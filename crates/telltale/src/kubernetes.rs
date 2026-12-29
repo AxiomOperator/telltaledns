@@ -46,6 +46,8 @@ pub(crate) const GRACE_S: u64 = 30;
 const HISTORY_S: u64 = 30 * 86_400;
 /// Most pod addresses in the table (ADR-150); past this the metric says so.
 pub(crate) const MAX_ADDRESSES: usize = 20_000;
+/// Most addresses the history holds, on the node that builds it and on the ones that take it.
+pub(crate) const MAX_HISTORY: usize = MAX_ADDRESSES * 2;
 /// Bound tokens rotate: re-read this often.
 const TOKEN_EVERY: Duration = Duration::from_secs(300);
 /// A watch ends after this, and the next pass lists everything again (drift guard).
@@ -313,6 +315,27 @@ pub(crate) struct Built {
     pub(crate) dropped: usize,
 }
 
+/// Keeps the history within what a peer takes ([`MAX_HISTORY`]): the addresses given up longest ago
+/// go first. A cluster that seldom uses an address twice (IPv6, many short jobs) would otherwise
+/// reach a table that every other node refuses.
+fn trim_history(history: &mut HashMap<IpAddr, Vec<Interval>>) {
+    let Some(over) = history
+        .len()
+        .checked_sub(MAX_HISTORY)
+        .filter(|over| *over > 0)
+    else {
+        return;
+    };
+    let mut by_age: Vec<(u64, IpAddr)> = history
+        .iter()
+        .map(|(ip, v)| (v.last().map_or(0, |l| l.to_s.unwrap_or(u64::MAX)), *ip))
+        .collect();
+    by_age.sort_unstable();
+    for (_, ip) in by_age.into_iter().take(over) {
+        history.remove(&ip);
+    }
+}
+
 impl Model {
     /// Starts from a persisted history (a restart keeps naming old rows).
     pub(crate) fn with_history(history: HashMap<IpAddr, Vec<Interval>>) -> Self {
@@ -478,6 +501,16 @@ impl Model {
             }
             !v.is_empty()
         });
+        trim_history(&mut self.history);
+    }
+
+    /// `[kubernetes] enabled` was turned off while this node keeps reading Gateway API routes: what was
+    /// read of the pods is dropped (nobody watches them any more), and who held which address is kept.
+    pub(crate) fn forget_pods(&mut self) {
+        self.pods.clear();
+        self.namespaces.clear();
+        self.listed.clear();
+        self.changes += 1;
     }
 
     /// REQ: FLT-017 (ADR-150) — the table: one workload per `ns/kind/name`, its pods (deleted
@@ -719,8 +752,11 @@ pub(crate) fn from_wire(w: Wire) -> Result<WorkloadTable, String> {
         .flat_map(|x| &x.pods)
         .map(|p| p.ips.len())
         .sum();
-    if addresses > MAX_ADDRESSES || w.history.len() > MAX_ADDRESSES * 2 {
-        return Err(format!("too large ({addresses} addresses)"));
+    if addresses > MAX_ADDRESSES || w.history.len() > MAX_HISTORY {
+        return Err(format!(
+            "too large ({addresses} addresses, {} in the history)",
+            w.history.len()
+        ));
     }
     let workloads = w
         .workloads
@@ -821,6 +857,22 @@ fn body_of(src: &crate::http::Sources, mut w: Wire) -> Result<Vec<u8>, String> {
     }
     let pack = |b: &[u8]| zstd::bulk::compress(b, 3).map_err(|e| e.to_string());
     let mut body = pack(&full)?;
+    // REQ: FLT-017 — then the older half of the history, again and again: it only names old rows.
+    if body.len() > MAX_BODY && !w.history.is_empty() {
+        kube.error(
+            "table",
+            "who held older pod addresses left out: too large to send",
+        );
+        let mut less: Wire = serde_json::from_slice(&full).map_err(|e| e.to_string())?;
+        less.history
+            .sort_by_key(|h| h.intervals.last().map_or(0, |l| l.to_s.unwrap_or(u64::MAX)));
+        while body.len() > MAX_BODY && !less.history.is_empty() {
+            less.history.drain(..less.history.len().div_ceil(2));
+            body = pack(&serde_json::to_vec(&less).map_err(|e| e.to_string())?)?;
+        }
+        less.names = None;
+        plain = plain.and(serde_json::to_vec(&less).ok());
+    }
     if body.len() > MAX_BODY
         && let Some(plain) = plain
     {
@@ -962,6 +1014,43 @@ pub(crate) struct Kube {
     /// ready before it has the names; after it the pod table goes out alone.
     gw_pending: AtomicU64,
     last_log: Mutex<Option<Instant>>,
+    /// Unix seconds each running list-and-watch loop was last confirmed, or started.
+    loops: Mutex<BTreeMap<u64, u64>>,
+    next_loop: AtomicU64,
+}
+
+fn lock_loops(k: &Kube) -> std::sync::MutexGuard<'_, BTreeMap<u64, u64>> {
+    k.loops.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One running loop's place in [`Kube::loops`]; gone with the loop.
+struct LoopSync {
+    kube: Arc<Kube>,
+    id: u64,
+}
+
+impl LoopSync {
+    /// The API server confirmed this loop's data. An error another loop set stays (a Gateway API kind
+    /// keeps its own, see `gateway::Model`).
+    fn confirmed(&self, now: u64) {
+        let oldest = {
+            let mut l = lock_loops(&self.kube);
+            l.insert(self.id, now);
+            l.values().min().copied().unwrap_or(now)
+        };
+        self.kube.update(|s| s.last_sync_s = oldest);
+    }
+
+    /// This loop has nothing to confirm (its kind isn't installed): the others say how fresh the table is.
+    fn idle(&self) {
+        lock_loops(&self.kube).remove(&self.id);
+    }
+}
+
+impl Drop for LoopSync {
+    fn drop(&mut self) {
+        self.idle();
+    }
 }
 
 impl Kube {
@@ -1020,10 +1109,15 @@ impl Kube {
         });
     }
 
-    /// REQ: DNS-023 — a Gateway API loop confirmed its data: the table is as fresh as `now`, and
-    /// an error another loop set stays (each kind keeps its own, see `gateway::Model`).
-    fn touch(&self, now: u64) {
-        self.update(|s| s.last_sync_s = now);
+    /// REQ: FLT-017, OBS-015 — a list-and-watch loop starts. The table is as fresh as the loop that was
+    /// confirmed longest ago, so one that keeps failing is seen while the others go on.
+    fn watching(self: &Arc<Self>, now: u64) -> LoopSync {
+        let id = self.next_loop.fetch_add(1, Ordering::Relaxed);
+        lock_loops(self).insert(id, now);
+        LoopSync {
+            kube: Arc::clone(self),
+            id,
+        }
     }
 
     /// REQ: DNS-023 — an error of a Gateway API loop: counted and logged like [`Self::error`],
@@ -1622,8 +1716,17 @@ fn namespace_line(model: &Mutex<Model>, line: &[u8]) -> Result<Option<String>, A
 struct Backoff(u64);
 
 impl Backoff {
-    fn reset(&mut self) {
-        self.0 = 0;
+    /// Between a watch and the next list: at once after a watch that held, a growing wait after one
+    /// that failed or ended at once. A list alone doesn't shorten the wait: a watch that is refused
+    /// each time (an account that may list but not watch) must not list everything every second.
+    async fn after_watch(&mut self, started: Instant, failed: bool) {
+        let held = started.elapsed() >= Duration::from_secs(5);
+        if held {
+            self.0 = 0;
+        }
+        if failed || !held {
+            self.wait().await;
+        }
     }
     async fn wait(&mut self) {
         self.0 = (self.0 * 2).clamp(1_000, 60_000);
@@ -1645,6 +1748,7 @@ async fn pods_loop(
         None => "/api/v1/pods".to_owned(),
     };
     let sel = pod_selector();
+    let sync = kube.watching(now_s());
     let mut backoff = Backoff(0);
     loop {
         let (items, mut rv) = match api.list::<PodObject>(&path, &sel).await {
@@ -1663,9 +1767,9 @@ async fn pods_loop(
             .pod_list(scope.as_deref(), &items, now);
         drop(items);
         kube.sync_ok.fetch_add(1, Ordering::Relaxed);
-        kube.synced(now);
+        kube.update(|s| s.last_error = None);
+        sync.confirmed(now);
         changed.notify_one();
-        backoff.reset();
         let m = Arc::clone(&model);
         let (k, c) = (Arc::clone(&kube), Arc::clone(&changed));
         let started = Instant::now();
@@ -1673,7 +1777,8 @@ async fn pods_loop(
             .watch(&path, &sel, &rv, |line| {
                 let r = pod_line(&m, line, now_s());
                 if r.is_ok() {
-                    k.synced(now_s());
+                    k.update(|s| s.last_error = None);
+                    sync.confirmed(now_s());
                     c.notify_one();
                 }
                 r
@@ -1682,15 +1787,12 @@ async fn pods_loop(
         match watched {
             Ok(v) => {
                 rv = v;
-                // A server that ends watches at once mustn't make this loop spin.
-                if started.elapsed() < Duration::from_secs(5) {
-                    backoff.wait().await;
-                }
+                backoff.after_watch(started, false).await;
             }
-            Err(ApiError::Gone) => {}
+            Err(ApiError::Gone) => backoff.after_watch(started, false).await,
             Err(e) => {
                 kube.error("watching pods", &e.to_string());
-                backoff.wait().await;
+                backoff.after_watch(started, true).await;
             }
         }
         let _ = rv; // the next pass lists again (the drift guard), from scratch
@@ -1719,7 +1821,6 @@ async fn namespaces_loop(
             .unwrap_or_else(PoisonError::into_inner)
             .namespace_list(&items);
         changed.notify_one();
-        backoff.reset();
         let m = Arc::clone(&model);
         let c = Arc::clone(&changed);
         let started = Instant::now();
@@ -1733,11 +1834,10 @@ async fn namespaces_loop(
             })
             .await
         {
-            Ok(_) if started.elapsed() < Duration::from_secs(5) => backoff.wait().await,
-            Ok(_) | Err(ApiError::Gone) => {}
+            Ok(_) | Err(ApiError::Gone) => backoff.after_watch(started, false).await,
             Err(e) => {
                 kube.error("watching namespaces", &e.to_string());
-                backoff.wait().await;
+                backoff.after_watch(started, true).await;
             }
         }
     }
@@ -1828,6 +1928,14 @@ async fn watch_main(
         // The pod watcher follows `[kubernetes] enabled`, the Gateway API reader follows
         // `[kubernetes.gateway_api] enabled`: either one runs without the other (DNS-023).
         let pods_on = wanted(&cfg);
+        if !pods_on && last_built.take().is_some() {
+            // Turned off by a reload: nothing is left of the pods, so turning it on again builds anew.
+            model
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forget_pods();
+            fixture_mtime = None;
+        }
         reader.retarget(
             &cfg,
             match &source {

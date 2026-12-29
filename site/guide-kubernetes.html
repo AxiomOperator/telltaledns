@@ -235,6 +235,7 @@ name = "home.example"
 [zone.kubernetes]
 gateway_classes = ["tailscale"]   # or gateways = ["infra/lan-gateway"]</code></pre>
     The zone's own records win over route names, and a name nothing holds is "no such name".</li>
+    <li class="step"><b>Shared Gateways:</b> a listener that takes routes from its own namespace only (<code>allowedRoutes</code> <code>Same</code>) gives no name to a route of another one. With a namespace <code>Selector</code>, give the routes a <code>sectionName</code>.</li>
     <li class="step"><b>Check it:</b> Explain says when a name came from a route, and the zone list shows how many names each zone holds and whether it has its first table.</li>
   </ol>
   <div class="callout"><p>Until a zone has received its first table, a name its own records do not hold gets SERVFAIL, not "no such name", so clients do not remember a wrong answer; a resolver pod waits for the table before it turns ready. The API server being unreachable never affects answering. The details are in the <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/kubernetes.md#names-from-gateway-api-routes">running guide</a>.</p></div>

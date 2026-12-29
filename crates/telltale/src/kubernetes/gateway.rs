@@ -358,7 +358,11 @@ fn accepted_listeners<'a>(r: &Object, p: &Parent, g: &'a Object) -> Vec<&'a List
             } else {
                 p.section_name == l.name
             };
-            section && (p.port == 0 || p.port == l.port)
+            // REQ: DNS-023 (ADR-338) — an accepted entry that names no listener says only that one of them took
+            // the route: a listener for its own namespace isn't one a route of another namespace is on.
+            let admits = !(l.own_namespace_only() && *ns != g.metadata.namespace)
+                || hits.iter().any(|s| s.section_name == l.name);
+            section && admits && (p.port == 0 || p.port == l.port)
         })
         .collect()
 }
@@ -571,7 +575,8 @@ pub(super) fn zone_tables(m: &Model, zones: &[ZoneSel], now: u64) -> Tables {
 pub(super) const NAMES_CAP: usize = 256 * 1024;
 /// Most zone keys, groups of a key, and bytes of a name or a target in a table received.
 const MAX_ZONES: usize = 512;
-const MAX_GROUPS: usize = 16;
+/// As many groups as a configuration can name (63, and `default`).
+const MAX_GROUPS: usize = 64;
 const MAX_TEXT: usize = 253;
 
 /// One zone key's names on the wire.
@@ -598,18 +603,33 @@ fn cost(n: &WireName) -> usize {
     48 + n.name.len() + n.addrs.len() * 42 + n.cname.as_ref().map_or(0, |c| c.len() + 12)
 }
 
+/// Bytes a zone takes on the wire without its names, rounded up.
+fn zone_cost(z: &WireZone) -> usize {
+    48 + z.apex.len() + z.groups.iter().map(|g| g.len() + 4).sum::<usize>()
+}
+
 /// The tables as they go on the wire: in order, at most [`NAMES_CAP`] bytes in all (the rest are
-/// counted, never an error), at most eight addresses to a name.
+/// counted, never an error), at most eight addresses to a name. The zones themselves come first: every
+/// zone that fits is listed before any name, so names in one never push the next past the limit.
 pub(super) fn to_wire_names(tables: &[(ZoneKey, Vec<ClusterName>)]) -> (Vec<WireZone>, u64) {
     let (mut used, mut dropped, mut full) = (0usize, 0u64, false);
-    let mut out = Vec::with_capacity(tables.len());
-    for (key, names) in tables {
-        let mut z = WireZone {
+    let mut out: Vec<WireZone> = Vec::with_capacity(tables.len());
+    for (key, _) in tables {
+        let z = WireZone {
             apex: key.apex().to_owned(),
             groups: key.groups().to_vec(),
             names: Vec::new(),
         };
-        used += 48 + z.apex.len() + z.groups.iter().map(|g| g.len() + 4).sum::<usize>();
+        if out.len() == MAX_ZONES || used + zone_cost(&z) > NAMES_CAP {
+            break;
+        }
+        used += zone_cost(&z);
+        out.push(z);
+    }
+    for (_, names) in tables.iter().skip(out.len()) {
+        dropped += names.len() as u64;
+    }
+    for (z, (_, names)) in out.iter_mut().zip(tables) {
         for n in names {
             let w = match &n.target {
                 Target::Addrs(a) => WireName {
@@ -631,7 +651,6 @@ pub(super) fn to_wire_names(tables: &[(ZoneKey, Vec<ClusterName>)]) -> (Vec<Wire
                 z.names.push(w);
             }
         }
-        out.push(z);
     }
     (out, dropped)
 }
@@ -651,7 +670,7 @@ pub(super) fn from_wire_names(
             return Err(refused());
         }
         total += z.names.len();
-        bytes += 48 + z.apex.len() + z.groups.iter().map(|g| g.len() + 4).sum::<usize>();
+        bytes += zone_cost(z);
         for n in &z.names {
             if n.addrs.len() > MAX_ADDRESSES
                 || n.name.len() > MAX_TEXT
@@ -1010,6 +1029,7 @@ fn watch_line(m: &Mutex<Model>, kind: Kind, line: &[u8]) -> Result<Option<String
 /// List, then watch until the watch ends, forever: one kind, in every namespace.
 async fn resource_loop(api: Arc<Api>, kind: Kind, sh: Shared) {
     let path = format!("{API}/{}", kind.resource());
+    let sync = sh.kube.watching(now_s());
     let mut backoff = Backoff(0);
     let mut not_found_since: Option<Instant> = None;
     loop {
@@ -1023,6 +1043,7 @@ async fn resource_loop(api: Arc<Api>, kind: Kind, sh: Shared) {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .not_found(kind, since.elapsed(), now_s());
+                sync.idle();
                 sh.changed.notify_one();
                 tokio::time::sleep(CRD_RETRY).await;
                 continue;
@@ -1040,26 +1061,24 @@ async fn resource_loop(api: Arc<Api>, kind: Kind, sh: Shared) {
             .unwrap_or_else(PoisonError::into_inner)
             .replace(kind, items);
         sh.kube.sync_ok.fetch_add(1, Ordering::Relaxed);
-        sh.kube.touch(now_s());
+        sync.confirmed(now_s());
         sh.changed.notify_one();
-        backoff.reset();
         let started = Instant::now();
         match api
             .watch(&path, "", &rv, |l| {
                 let r = watch_line(&sh.model, kind, l);
                 if r.is_ok() {
-                    sh.kube.touch(now_s());
+                    sync.confirmed(now_s());
                     sh.changed.notify_one();
                 }
                 r
             })
             .await
         {
-            Ok(_) if started.elapsed() < Duration::from_secs(5) => backoff.wait().await,
-            Ok(_) | Err(ApiError::Gone) => {}
+            Ok(_) | Err(ApiError::Gone) => backoff.after_watch(started, false).await,
             Err(e) => {
                 fail(&sh, kind, &path, &e);
-                backoff.wait().await;
+                backoff.after_watch(started, true).await;
             }
         }
     }

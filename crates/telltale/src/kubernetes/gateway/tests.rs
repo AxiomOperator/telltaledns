@@ -19,6 +19,7 @@ fn gw(
             name: (*n).into(),
             hostname: (*h).into(),
             port: *port,
+            ..Listener::default()
         })
         .collect();
     o.status.addresses = addrs
@@ -276,6 +277,42 @@ fn dns_023_status_matching_tolerates_a_missing_section_name() {
         vec![route("r", &["a.home.example"], vec![p], spec(""))],
     );
     assert_eq!(build(&m, &all, None).names.len(), 1);
+}
+
+// REQ: DNS-023 (ADR-338) — a route of another namespace gets no name on a listener for the Gateway's own
+// namespace, unless the Gateway says that this very listener took it.
+#[test]
+fn dns_023_a_listener_for_its_own_namespace_takes_no_other_routes() {
+    let mut g = gw(
+        "gateways",
+        "lan",
+        "lan-a",
+        &[
+            ("apps", "*.apps.home.example", 443),
+            ("own", "*.home.example", 443),
+        ],
+        &[("", "192.0.2.1")],
+    );
+    g.spec.listeners[0].allowed_routes.namespaces.from = "All".into();
+    g.spec.listeners[1].allowed_routes.namespaces.from = "Same".into();
+    let hosts = ["x.apps.home.example", "bank.home.example"];
+    let names = |r: Object| {
+        let b = build(&model(vec![g.clone()], vec![r]), &all, None);
+        names_of(&b)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let any = || vec![parent("gateways", "lan", "")];
+    let r = route("r", &hosts, any(), any());
+    assert_eq!(names(r.clone()), ["x.apps.home.example"]);
+    // The status names the listener.
+    let own = || vec![parent("gateways", "lan", "own")];
+    assert!(names(route("r", &hosts, own(), own())).contains(&"bank.home.example".to_owned()));
+    // A route beside the Gateway.
+    let mut near = r;
+    near.metadata.namespace = "gateways".into();
+    assert_eq!(names(near).len(), 2);
 }
 
 // REQ: DNS-023 — Gateways are picked by the caller (class, or namespace and name).

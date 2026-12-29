@@ -74,6 +74,30 @@ pub(super) struct Listener {
     /// `""`: the listener has no hostname.
     pub(super) hostname: String,
     pub(super) port: u16,
+    #[serde(rename = "allowedRoutes")]
+    pub(super) allowed_routes: AllowedRoutes,
+}
+
+impl Listener {
+    /// It takes routes from the Gateway's own namespace only. The API server writes the default (`Same`)
+    /// into every Gateway, so an absent value isn't read as it.
+    pub(super) fn own_namespace_only(&self) -> bool {
+        self.allowed_routes.namespaces.from == "Same"
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct AllowedRoutes {
+    pub(super) namespaces: RouteNamespaces,
+}
+
+/// Which namespaces' routes a listener takes: `Same`, `All`, or `Selector` (by the namespace's labels,
+/// which this node may not read).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct RouteNamespaces {
+    pub(super) from: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

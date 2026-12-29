@@ -456,7 +456,8 @@ and `get_workload`. `plan_assign_client` with a workload's name plans a rule. A 
 works as `client` in the query log, the timeline, rhythm, identity, and explain.
 
 **When the API server can't be reached**, DNS answers as always. Pods keep the names they had,
-and new pods are plain addresses until the watch is back. After 15 minutes the health level
+and new pods are plain addresses until the watch is back. After 15 minutes without word on any one
+of the things it watches (pods, Gateways, a route kind), the health level
 turns **degraded** (`kubernetes_stale`), and the `TelltaleDNSKubernetesWatchStale` alert
 fires. A resolver pod that went ready without the table (see above) is degraded with
 `kubernetes_table_missing` until it has one. Metrics: `telltale_kubernetes_pods`, `telltale_kubernetes_workloads`,
@@ -465,7 +466,7 @@ fires. A resolver pod that went ready without the table (see above) is degraded 
 
 Limits: one Kubernetes API per cluster; pods on the host network are the node's address and
 stay that; a deleted pod's address stays its own for 30 seconds (queries still in flight), then
-the history keeps who held it for 30 days; at most 20,000 pod addresses (the metric
+the history keeps who held it for 30 days, for the 40,000 addresses used last; at most 20,000 pod addresses (the metric
 `telltale_kubernetes_addresses_dropped` says when more are left out). TelltaleDNS doesn't answer
 `cluster.local` itself: CoreDNS does.
 
@@ -501,7 +502,10 @@ ClusterRole gives.
 
 **What becomes a name.** A hostname of a route counts for a Gateway when the route's own parent
 reference names that Gateway (and its listener, if it says one) and the route's status says
-`Accepted=True` for it. The route's hostnames are intersected with the listener's: a route
+`Accepted=True` for it. A listener that takes routes from its own namespace only
+(`allowedRoutes.namespaces.from: Same`) gives no name to a route of another one, unless the
+status names that listener. A `Selector` isn't checked: this node may not read namespace labels
+there, so give such routes a `sectionName`. The route's hostnames are intersected with the listener's: a route
 `app.home.example` on a listener `*.home.example` gives `app.home.example`; a route with no
 hostname takes the listener's, and a route with no hostname on a listener with none matches
 every name and gives nothing (counted as `matches_every_name`). Names outside the zone are left out. Each name is answered

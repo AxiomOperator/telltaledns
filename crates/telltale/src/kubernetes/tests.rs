@@ -1812,3 +1812,119 @@ fn dns_023_saved_names_are_applied_at_start_whatever_their_age() {
         Some(1)
     );
 }
+
+// REQ: DNS-023 — a table a valid configuration makes is one the peers take: as many groups as there can
+// be, and zones that follow one whose names fill the budget.
+#[test]
+fn dns_023_what_is_sent_is_within_what_is_taken() {
+    use telltale_policy::{ClusterName, ClusterTarget, ZoneKey};
+    let names = |apex: &str| -> Vec<ClusterName> {
+        (0..2_000)
+            .map(|n| ClusterName {
+                name: format!("{}-{n}.{apex}", "x".repeat(150)),
+                target: ClusterTarget::Addrs(vec!["192.0.2.1".parse().unwrap()]),
+            })
+            .collect()
+    };
+    let groups: Vec<String> = (0..40).map(|g| format!("group-{g}")).collect();
+    let tables: Vec<_> = (0..20)
+        .map(|z| {
+            let apex = format!("z{z}.example");
+            let n = if z == 0 { names(&apex) } else { Vec::new() };
+            (ZoneKey::new(&apex, &groups), n)
+        })
+        .collect();
+    let (zones, dropped) = gateway::to_wire_names(&tables);
+    assert!(dropped > 0 && !zones[0].names.is_empty());
+    assert_eq!(gateway::from_wire_names(&zones).unwrap().len(), 20);
+}
+
+// REQ: FLT-017 — the history stays within what a peer takes: the addresses given up longest ago go.
+#[test]
+fn flt_017_the_history_is_bounded() {
+    let interval = |to_s| Interval {
+        text: "shop/deploy/web".into(),
+        key: telltale_telemetry::workload::key("shop/deploy/web"),
+        from_s: 1,
+        to_s,
+    };
+    let ip = |n: usize| IpAddr::from(std::net::Ipv6Addr::from_bits((1 << 125) | n as u128));
+    let mut h: HashMap<IpAddr, Vec<Interval>> = (0..MAX_HISTORY + 10)
+        .map(|n| (ip(n), vec![interval(Some(n as u64 + 2))]))
+        .collect();
+    h.insert(ip(0), vec![interval(None)]);
+    trim_history(&mut h);
+    assert_eq!(h.len(), MAX_HISTORY);
+    assert!(h.contains_key(&ip(0)), "still held");
+    assert!(!h.contains_key(&ip(1)) && !h.contains_key(&ip(10)));
+    assert!(h.contains_key(&ip(11)));
+    let table = WorkloadTable::new(Vec::new()).with_history(h);
+    assert!(from_wire(to_wire(&table, 1, "a")).is_ok());
+}
+
+// REQ: FLT-017, OBS-015 — the table is as fresh as the loop confirmed longest ago; a loop that ended or
+// has nothing to read doesn't count.
+#[test]
+fn obs_015_one_failing_watch_is_not_hidden_by_another() {
+    let kube = Arc::new(Kube::default());
+    kube.update(|s| s.role = Role::Watching);
+    let (pods, routes, missing) = (kube.watching(100), kube.watching(100), kube.watching(100));
+    assert_eq!(kube.age_s(100), None, "nothing read yet");
+    missing.idle();
+    pods.confirmed(101);
+    routes.confirmed(101);
+    let later = 101 + STALE_S + 1;
+    routes.confirmed(later);
+    assert!(kube.stale(later), "the pods' watch says nothing");
+    pods.confirmed(later);
+    assert!(!kube.stale(later));
+    drop(pods);
+    routes.confirmed(later + 5);
+    assert_eq!(kube.age_s(later + 5), Some(0));
+}
+
+// REQ: FLT-017 — a watch that fails right after each list makes the wait grow; one that held resets it.
+#[tokio::test(start_paused = true)]
+async fn flt_017_a_watch_that_keeps_failing_waits_longer() {
+    let mut b = Backoff(0);
+    for want in [1_000, 2_000, 4_000] {
+        b.after_watch(Instant::now(), true).await;
+        assert_eq!(b.0, want);
+    }
+    let held = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("the machine is up for a minute");
+    b.after_watch(held, false).await;
+    assert_eq!(b.0, 0);
+}
+
+// REQ: FLT-017, DNS-023 — turned off and on again while the Gateway reader goes on: nothing of the pods
+// is left, so the next list builds the table again; who held which address is kept.
+#[test]
+fn flt_017_forgotten_pods_are_built_again() {
+    let mut m = Model::default();
+    let list: List<PodObject> = serde_json::from_str(&format!(
+        r#"{{"items":[{}]}}"#,
+        pod_json(
+            "web-abc12-x1",
+            "shop",
+            "web-abc12",
+            "abc12",
+            "10.42.1.1",
+            "9"
+        )
+    ))
+    .unwrap();
+    let build = |m: &mut Model, now| {
+        let cfg = KubernetesConfig::default();
+        m.build(&cfg, &|_| true, &mut HashSet::new(), now).pods
+    };
+    m.pod_list(None, &list.items, 100);
+    assert_eq!(build(&mut m, 100), 1);
+    let before = m.changes;
+    m.forget_pods();
+    assert!(!m.listed(&[None]) && m.changes > before);
+    assert!(!m.history.is_empty());
+    m.pod_list(None, &list.items, 200);
+    assert_eq!(build(&mut m, 200), 1);
+}
