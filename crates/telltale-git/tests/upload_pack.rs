@@ -131,6 +131,7 @@ fn req(last: Option<String>) -> Request {
         git_ref: "main".into(),
         path: "telltale/shared.toml".into(),
         last,
+        again: false,
         allow_rewind: false,
         signers: None,
         max_file: 1 << 20,

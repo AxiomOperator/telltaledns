@@ -53,6 +53,8 @@ pub struct Request {
     pub path: String,
     /// The commit last used, if any.
     pub last: Option<String>,
+    /// The file is wanted even if the ref still points at `last`: it isn't kept any more.
+    pub again: bool,
     /// Accept a commit that doesn't descend from `last` (a force-push or a rewind).
     pub allow_rewind: bool,
     /// When set, commits must be SSH-signed by one of these.
@@ -311,12 +313,14 @@ fn find_file(
 pub async fn fetch_file(t: &dyn Transport, req: &Request) -> Result<Outcome, Error> {
     let caps = caps(t).await?;
     let head = resolve(t, &req.git_ref).await?;
-    if req.last.as_deref() == Some(head.as_str()) {
+    let same = req.last.as_deref() == Some(head.as_str());
+    if same && !req.again {
         return Ok(Outcome::Unchanged(head));
     }
     // History only moves forward.
     if let Some(old) = req.last.as_deref()
         && !req.allow_rewind
+        && !same
     {
         let (deepen, filter) = if caps.filter {
             (1000, Some("tree:0"))
@@ -509,6 +513,7 @@ mod tests {
             git_ref: git_ref.into(),
             path: "shared.toml".into(),
             last: None,
+            again: false,
             allow_rewind: false,
             signers: None,
             max_file: 1 << 20,
@@ -596,6 +601,24 @@ mod tests {
                 e.refused && e.message.contains("isn't a regular file"),
                 "{bad}: {e:?}"
             );
+        }
+    }
+
+    /// REQ: CLU-003 (ADR-049) — the file of the commit in use is read again when it is wanted: by a
+    /// primary that has the commit's ID from the cluster and not the file.
+    #[tokio::test]
+    async fn clu_003_the_commit_in_use_is_read_again_when_wanted() {
+        let (t, id) = repo_with("100644", (Kind::Blob, b"x = 1\n"));
+        let mut req = request(&id);
+        req.last = Some(id.clone());
+        assert!(matches!(
+            fetch_file(&t, &req).await.unwrap(),
+            Outcome::Unchanged(_)
+        ));
+        req.again = true;
+        match fetch_file(&t, &req).await.unwrap() {
+            Outcome::Changed(f) => assert_eq!((f.commit, f.content), (id, b"x = 1\n".to_vec())),
+            Outcome::Unchanged(c) => panic!("not read: {c}"),
         }
     }
 }

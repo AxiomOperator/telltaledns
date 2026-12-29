@@ -394,6 +394,10 @@ pub async fn run(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
 
 /// One turn of the election, under its lock: returns what to send and do.
 fn step(cluster: &Cluster, id: &Identity, reply: Option<(String, Reply)>, now: u64) -> Vec<Out> {
+    #[cfg(test)]
+    cluster
+        .test_clock
+        .store(now, std::sync::atomic::Ordering::Release);
     let mut guard = cluster
         .election
         .lock()
@@ -402,7 +406,7 @@ fn step(cluster: &Cluster, id: &Identity, reply: Option<(String, Reply)>, now: u
         // Manual mode: roles change only by `promote` (ADR-051).
         *guard = None;
         drop(guard);
-        cluster.set_lease_ok(true);
+        cluster.set_lease(true, u64::MAX);
         return Vec::new();
     }
     let voters = voters(id);
@@ -473,7 +477,12 @@ fn step(cluster: &Cluster, id: &Identity, reply: Option<(String, Reply)>, now: u
     let jitter = rand::random::<u64>() % (LEASE_MS / 2);
     outs.extend(el.tick(now, jitter));
     // A primary writes only while its lease holds.
-    cluster.set_lease_ok(!cluster.is_primary() || el.writable(now));
+    let until = if cluster.is_primary() {
+        el.lease_until().unwrap_or(0)
+    } else {
+        u64::MAX
+    };
+    cluster.set_lease(!cluster.is_primary() || el.writable(now), until);
     cluster.set_failover_view(FailoverView {
         active: true,
         voters: el.voters.clone(),

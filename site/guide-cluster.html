@@ -88,7 +88,7 @@
       <ol class="guide">
         <li>On an eligible node, open the <b>Cluster</b> page and choose <b>Promote this node…</b>. It asks for your password again (and your authenticator code, if you use two-factor sign-in). Or stop the node, run <code>telltale cluster promote</code>, and start it.</li>
         <li>The node continues from the last version it applied, and every node follows it.</li>
-        <li>If the old primary comes back, it steps down by itself. Anything it changed in the meantime is listed under <b>Conflicts</b> (Cluster → Health), so you can make those changes again.</li>
+        <li>If the old primary comes back, it steps down by itself. Anything it changed in the meantime is listed under <b>Conflicts</b> (Cluster → Health), even if the role moved more than once while it was away, so you can make those changes again.</li>
       </ol>
       <p class="muted">Promotion is refused while the primary is up, so a mistake can't split the cluster. To move the role back later, stop the current primary, wait until the Cluster page shows it as down (it has to be silent for about 15 seconds), then promote the node you want.</p>
     </div>

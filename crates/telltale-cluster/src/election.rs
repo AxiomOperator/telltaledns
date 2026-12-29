@@ -277,6 +277,14 @@ impl Elector {
         matches!(self.phase, Phase::Leader { lease_until_ms, .. } if now_ms < lease_until_ms)
     }
 
+    /// When this node's lease as the primary ends, if it leads.
+    pub fn lease_until(&self) -> Option<u64> {
+        match self.phase {
+            Phase::Leader { lease_until_ms, .. } => Some(lease_until_ms),
+            _ => None,
+        }
+    }
+
     /// The epoch this node leads, if it's the primary.
     pub fn leading(&self) -> Option<u64> {
         match self.phase {

@@ -829,7 +829,7 @@ fn merge_findings(parts: Vec<(String, Vec<AnomalyFinding>)>) -> Vec<AnomalyFindi
     out
 }
 
-fn no_lease() -> Problem {
+pub(crate) fn no_lease() -> Problem {
     Problem::unavailable("this primary can't reach a majority of voters, so it isn't taking changes")
         .hint("DNS keeps answering. Changes resume when a majority of voters is reachable again; see the Cluster page.")
 }

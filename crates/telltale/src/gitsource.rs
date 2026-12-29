@@ -136,6 +136,39 @@ pub(crate) fn save_pin(cfg: &Config, repo: &str, git_ref: &str, path: &str) {
     }
 }
 
+/// REQ: CLU-003 (ADR-049) — this node, a replica, serves the commit `s` of the cluster's source: the
+/// commit it used when it was the primary itself, if another, is out of date. Made the primary
+/// again, it carries on from the version it applied and fetches the file anew, instead of
+/// publishing the old commit to the whole cluster until its first poll. A later commit must still
+/// descend from this one.
+pub(crate) fn follow(cfg: &Config, s: &telltale_cluster::sync::SourceInfo) {
+    let dir = cluster_dir(cfg);
+    if cfg.cluster.git.is_none() {
+        return; // it never fetches
+    }
+    if status(cfg).is_some_and(|st| st.commit.as_deref() == Some(s.commit.as_str())) {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(dir.join(SHARED))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("cluster: can't drop the Git commit this node used as primary: {e}");
+        return;
+    }
+    save_status(
+        cfg,
+        &Status {
+            commit: Some(s.commit.clone()),
+            author: s.author.clone(),
+            time: s.time,
+            subject: s.subject.clone(),
+            signed_by: s.signed_by.clone(),
+            checked_ms: now_ms(),
+            ..Status::default()
+        },
+    );
+}
+
 /// The repository over HTTPS (smart HTTP, protocol v2).
 struct Https {
     client: telltale_filter::fetch::Client,
@@ -318,6 +351,7 @@ async fn fetch_and_keep(cfg: &Config, g: &GitSourceConfig) -> Result<bool, (Stri
         git_ref: g.git_ref.to_string(),
         path: g.path.to_string(),
         last: st.commit.clone(),
+        again: !cluster_dir(cfg).join(SHARED).is_file(),
         allow_rewind: g.allow_rewind,
         signers,
         max_file,
@@ -367,7 +401,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// The poll loop: on the primary only; `poke` (the webhook) checks at once.
+/// The poll loop: on the primary only; `poke` (the webhook) and becoming the primary check at once.
 pub(crate) async fn run(
     cluster: Arc<Cluster>,
     sources: Arc<crate::http::Sources>,
@@ -375,6 +409,7 @@ pub(crate) async fn run(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut first = true;
+    let mut roles = cluster.role_watch();
     loop {
         let cfg = sources.config.load_full();
         let Some(g) = cfg.cluster.git.clone() else {
@@ -389,6 +424,7 @@ pub(crate) async fn run(
             tokio::select! {
                 _ = stop.changed() => return,
                 () = poke.notified() => {}
+                r = roles.changed() => if r.is_err() { return },
                 () = tokio::time::sleep(Duration::from_secs(u64::from(g.poll_secs))) => {}
             }
         }
@@ -1121,5 +1157,87 @@ mod tests {
                 assert!(err.contains("regular file"), "{}: {err}", p.display());
             }
         }
+    }
+
+    fn git_config(dir: &Path) -> Config {
+        let mut c = telltale_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                "[cluster.git]\nrepo = \"https://127.0.0.1:1/homelab\"\npath = \"shared.toml\"\n",
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        c.node.data_dir = telltale_config::SafeString::new(dir.to_str().unwrap()).unwrap();
+        c
+    }
+
+    /// REQ: CLU-003 (ADR-049) — a former Git primary that applied a later commit as a replica drops the
+    /// one it used: made the primary again, it would publish the old one to the cluster. The commit
+    /// it applied is the one later ones must descend from. The same commit changes nothing.
+    #[test]
+    fn clu_003_a_replica_follows_the_clusters_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = git_config(dir.path());
+        std::fs::create_dir_all(cluster_dir(&cfg)).unwrap();
+        std::fs::write(cluster_dir(&cfg).join(SHARED), "[cache]\nmax_ttl = 60\n").unwrap();
+        save_status(
+            &cfg,
+            &Status {
+                commit: Some("a".repeat(40)),
+                ..Status::default()
+            },
+        );
+        let at = |c: &str| telltale_cluster::sync::SourceInfo {
+            commit: c.repeat(40),
+            author: "sam".into(),
+            ..telltale_cluster::sync::SourceInfo::default()
+        };
+        follow(&cfg, &at("a"));
+        assert!(shared(&cfg).is_some(), "the commit in use");
+        follow(&cfg, &at("b"));
+        assert!(shared(&cfg).is_none(), "the old commit's file");
+        let st = status(&cfg).unwrap();
+        assert_eq!(st.commit, Some("b".repeat(40)));
+        assert_eq!(st.author, "sam");
+    }
+
+    /// REQ: CLU-003 (ADR-049) — a node checks its Git source when it becomes the primary, not up to
+    /// `poll_secs` later.
+    #[tokio::test]
+    async fn clu_003_a_promoted_node_checks_git_at_once() {
+        use telltale_cluster::node::{Identity, Role};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = git_config(dir.path());
+        let mut id = Identity::init(
+            dir.path(),
+            "home",
+            vec!["https://node.example.test:8443".into()],
+            "home",
+        )
+        .unwrap();
+        id.save_role(Role::Replica, 1).unwrap();
+        let cluster = Cluster::new(id, "0.1.0");
+        let sources = Arc::new(crate::http::tests::sources_in(dir.path()));
+        sources.config.store(Arc::new(cfg.clone()));
+        let (_stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(run(
+            Arc::clone(&cluster),
+            sources,
+            Arc::new(Notify::new()),
+            stopped,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(status(&cfg).is_none(), "a replica doesn't check");
+        cluster.set_role(Role::Primary, 2).unwrap();
+        let checked = tokio::time::timeout(Duration::from_secs(20), async {
+            while status(&cfg).is_none_or(|s| s.checked_ms == 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        task.abort();
+        assert!(checked.is_ok(), "no check after the promotion");
     }
 }

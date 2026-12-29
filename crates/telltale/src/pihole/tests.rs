@@ -449,5 +449,5 @@ fn api_007_a_reservation_keeps_its_networks_groups() {
     };
     assert_eq!(groups("tablet"), ["Kids"]);
     assert!(groups("desk").is_empty(), "the default group's");
-    assert!(groups("printer").is_empty());
+    assert!(groups("printer").is_empty(), "in no network client");
 }

@@ -644,3 +644,24 @@ fn clu_005_a_winner_that_cannot_store_its_role_steps_down_and_waits_before_stand
     assert!(pc.may_publish(), "it publishes once it holds the lease");
     drop(dirs);
 }
+
+// REQ: CLU-005 (ADR-056) — the lease ends by the clock, not by the election's next turn: a node that
+// stalled (suspended, a starved runtime) doesn't publish on a lease that ran out meanwhile.
+#[test]
+fn clu_005_a_lease_ends_without_another_turn_of_the_election() {
+    let (dirs, primary, eligible, witness) = trio(true);
+    primary.save_failover("auto").unwrap();
+    let pc = Cluster::new(primary.reload(), "0.1.0");
+    let run = run_election(&pc, &[&eligible, &witness], 1_000, 41_000);
+    assert_elected(&pc, &run, [&eligible, &witness]);
+    let left = pc.failover_view().lease_ms_left;
+    assert!(left > 0);
+    let at = |ms: u64| {
+        pc.test_clock
+            .store(41_000 + ms, std::sync::atomic::Ordering::Release);
+        pc.may_publish()
+    };
+    assert!(at(left - 1));
+    assert!(!at(left), "no turn ran since");
+    drop(dirs);
+}

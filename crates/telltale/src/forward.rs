@@ -151,7 +151,11 @@ pub(crate) async fn handle(
     body: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     let write: Write = serde_json::from_slice(&body).map_err(|e| format!("bad write: {e}"))?;
-    let answer = if cluster.is_primary() {
+    // REQ: CLU-005 (ADR-056) — as for a write made here: a primary without its lease takes none,
+    // since another node may be elected and never see it.
+    let answer = if cluster.is_primary() && !cluster.may_publish() {
+        Answer::Err(crate::federated::no_lease().into())
+    } else if cluster.is_primary() {
         let via = cluster
             .members()
             .into_iter()
@@ -581,5 +585,72 @@ mod tests {
             panic!("expected managed")
         };
         assert!(!by_admin, "an older node's write isn't an administrator's");
+    }
+
+    // REQ: CLU-005 (ADR-056) — a primary that has no lease refuses a peer's write and rollout command
+    // as it refuses its own (503), and still answers what only reads.
+    #[tokio::test]
+    async fn clu_005_a_primary_without_its_lease_takes_no_forwarded_change() {
+        use telltale_cluster::node::Identity;
+        let dir = tempfile::tempdir().unwrap();
+        let mut id = Identity::init(
+            dir.path(),
+            "home",
+            vec!["https://node.example.test:8443".into()],
+            "home",
+        )
+        .unwrap();
+        id.save_role(telltale_cluster::node::Role::Primary, 1)
+            .unwrap();
+        id.save_failover("auto").unwrap();
+        // Three voters: automatic failover is on.
+        let me = id.registry().remove(0);
+        let voter = |node_id: &str| telltale_cluster::node::NodeRecord {
+            node_id: node_id.into(),
+            ..me.clone()
+        };
+        id.save_registry(&[me.clone(), voter("node-b"), voter("node-c")])
+            .unwrap();
+        let cluster = Cluster::new(id.reload(), "0.1.0");
+        assert!(cluster.is_primary() && !cluster.may_publish());
+        let src = Arc::new(crate::http::tests::sources_in(dir.path()));
+        let local: Shared = Arc::new(crate::api_backend::ApiBackend {
+            src: Arc::clone(&src),
+        });
+        let write = Write::AnomalyAck(AnomalyAckWrite {
+            ids: vec!["6ab0f180a1b2c3d4".into()],
+            note: None,
+            ack: true,
+            by: "alice".into(),
+        });
+        let command = crate::rollout::surface::Call::Command(telltale_api::RolloutWrite::Unpin {
+            dry_run: false,
+            expect: None,
+            by: "alice".into(),
+        });
+        let ask = |rollout: bool, body: Vec<u8>| {
+            let (s, l, c) = (Arc::clone(&src), Arc::clone(&local), Arc::clone(&cluster));
+            async move {
+                let b = if rollout {
+                    crate::rollout::surface::handle(s, l, c, "node-b".into(), body).await
+                } else {
+                    handle(s, l, c, "node-b".into(), body).await
+                };
+                serde_json::from_slice::<serde_json::Value>(&b.unwrap()).unwrap()
+            }
+        };
+        for (rollout, body) in [
+            (false, serde_json::to_vec(&write).unwrap()),
+            (true, serde_json::to_vec(&command).unwrap()),
+        ] {
+            let a = ask(rollout, body).await;
+            assert!(
+                a["err"].to_string().contains("a majority of voters"),
+                "rollout={rollout}: {a}"
+            );
+        }
+        let status = serde_json::to_vec(&crate::rollout::surface::Call::Status).unwrap();
+        let a = ask(true, status).await;
+        assert!(!a.to_string().contains("a majority of voters"), "{a}");
     }
 }

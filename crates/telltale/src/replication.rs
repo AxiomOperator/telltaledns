@@ -772,8 +772,7 @@ fn safe_name(n: &str) -> bool {
 }
 
 /// Installs a replicated filter snapshot as `<data_dir>/snapshots/<version>` (unless that's
-/// already it) and removes the others, so `explain` and cold starts see exactly what the
-/// primary compiled.
+/// already it). The others stay until the version is recorded ([`keep_only`]).
 fn install_filter(cfg: &Config, store: &BlobStore, f: &FilterRef) -> Result<PathBuf, String> {
     let dir = snapshot_dir(cfg, f);
     let want = f
@@ -801,6 +800,16 @@ fn install_filter(cfg: &Config, store: &BlobStore, f: &FilterRef) -> Result<Path
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
     }
+    Ok(dir)
+}
+
+/// Removes the filter snapshots but `dir`, so `explain` and cold starts see exactly what the
+/// primary compiled.
+///
+/// REQ: CLU-004, FLT-004 — only once `applied.json` names `dir`: a node that stops before that
+/// starts with the version it had, and needs that version's snapshot.
+fn keep_only(cfg: &Config, dir: &Path) {
+    let parent = data_dir(cfg).join("snapshots");
     for e in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
         if e.path() != dir
             && e.file_name()
@@ -810,13 +819,25 @@ fn install_filter(cfg: &Config, store: &BlobStore, f: &FilterRef) -> Result<Path
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
-    Ok(dir)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
+}
+
+/// REQ: CLU-003 — [`write_atomic`] that is on the disk when it returns: a power cut leaves the old
+/// file or the new one, not an empty one.
+fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    path.parent()
+        .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
 }
 
 /// Starts replication: a supervisor runs the publisher while this node is primary and the
@@ -1056,7 +1077,13 @@ async fn apply(
         warn!("cluster: acknowledged anomalies not taken in: {e}");
     }
     let json = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
-    write_atomic(&cdir.join(APPLIED), &json).map_err(|e| e.to_string())?;
+    write_durable(&cdir.join(APPLIED), &json).map_err(|e| e.to_string())?;
+    if let Some(dir) = &dir {
+        keep_only(&file, dir);
+    }
+    if let Some(s) = &m.source {
+        crate::gitsource::follow(&file, s);
+    }
     // REQ: CLU-013 — this version says whether the cluster is pinned; a pin this node made when it
     // was the primary is over.
     if let Err(e) = rollout::forget_own_pin(&cdir) {
@@ -1291,9 +1318,11 @@ fn record_orphans(cdir: &Path, store: &BlobStore, m: &ClusterManifest) -> Result
     if m.epoch <= mine.epoch {
         return Ok(()); // not a newer primary's version
     }
+    // REQ: CLU-003 (ADR-051) — the version the new epoch continued from says which of this node's
+    // were seen. After two failovers it is another node's, and says nothing of them: they are kept
+    // as a conflict then, if they differ from what the cluster has now.
     if let Some((be, bs)) = m.base
-        && mine.epoch == be
-        && mine.seq > bs
+        && ((mine.epoch == be && mine.seq > bs) || mine.epoch < be)
     {
         let old = std::fs::read(cdir.join("published-config.json")).unwrap_or_default();
         let new = store.read(&m.config).unwrap_or_default();
@@ -1303,6 +1332,10 @@ fn record_orphans(cdir: &Path, store: &BlobStore, m: &ClusterManifest) -> Result
         );
         let mut changed = Vec::new();
         crate::server::changed_paths(&b, &a, String::new(), &mut changed);
+        if mine.epoch < be && changed.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return Ok(());
+        }
         let c = Conflict {
             epoch: mine.epoch,
             seq: mine.seq,
@@ -1327,7 +1360,8 @@ fn record_orphans(cdir: &Path, store: &BlobStore, m: &ClusterManifest) -> Result
         warn!(
             epoch = c.epoch,
             seq = c.seq,
-            "this node's last versions were never seen by the new primary: kept under Conflicts"
+            certain = mine.epoch == be,
+            "this node's last versions aren't known to the new primary: kept under Conflicts"
         );
     }
     let _ = std::fs::remove_file(&path);
@@ -1362,7 +1396,7 @@ fn now_ms() -> u64 {
 }
 
 /// What the primary last published (persisted, so `seq` only grows across restarts).
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Published {
     #[serde(default)]
     epoch: u64,
@@ -1385,6 +1419,37 @@ struct Published {
     /// REQ: OBS-014 — hash of the published acknowledged anomalies.
     #[serde(default)]
     acks: String,
+}
+
+impl Published {
+    /// REQ: CLU-003 — this record, or, when it is lost or unreadable, one that counts on from the
+    /// newest version of the history: a counter that started again would publish versions every
+    /// replica takes for old ones. Its content is unknown, so the next pass publishes.
+    fn or_from_history(
+        self,
+        versions: &rollout::Versions,
+        inherited: Option<&ClusterManifest>,
+    ) -> Self {
+        let newest = versions.entries.iter().map(|v| (v.epoch, v.seq)).max();
+        match newest {
+            Some((epoch, seq)) if (self.epoch, self.seq) == (0, 0) => {
+                warn!(
+                    epoch,
+                    seq,
+                    "cluster: the record of the last published version is missing: counting on from the version history"
+                );
+                Self {
+                    epoch,
+                    seq,
+                    base: inherited
+                        .filter(|m| m.epoch < epoch)
+                        .map(|m| (m.epoch, m.seq)),
+                    ..Self::default()
+                }
+            }
+            _ => self,
+        }
+    }
 }
 
 /// The newest filter snapshot as replicated blobs (its own manifest included).
@@ -1566,6 +1631,8 @@ impl Primary {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let inherited = last_applied(&cfg);
+        let mut versions = rollout::Versions::load(&cdir);
+        let last = last.or_from_history(&versions, inherited.as_ref());
         let key = match cluster.identity.ca_key_pem() {
             Ok(k) => k,
             Err(e) => {
@@ -1575,7 +1642,6 @@ impl Primary {
         };
         let store = BlobStore::open(data_dir(&cfg)).ok();
         let mut ro = rollout::State::load(&cdir);
-        let mut versions = rollout::Versions::load(&cdir);
         let mut force = false;
         // REQ: CLU-013 — a rollout a restart interrupted starts again (the canary version is
         // published anew, to the canaries first).
@@ -1930,14 +1996,19 @@ impl Primary {
         }
     }
 
-    /// Records the published version, persists the state, and keeps the blobs the history,
-    /// the inherited version, and the pin need (the snapshot's files hard-linked in).
-    fn persist(&mut self, filter: Option<&(FilterRef, Vec<(String, PathBuf)>)>) {
-        if let Ok(b) = serde_json::to_vec(&self.last)
-            && let Err(e) = write_atomic(&self.state_path, &b)
+    /// REQ: CLU-003 — records `p` as the last published version, on the disk before it goes out: a
+    /// version nobody recorded would be published again with other content under its number.
+    fn record_published(&self, p: &Published) {
+        if let Ok(b) = serde_json::to_vec(p)
+            && let Err(e) = write_durable(&self.state_path, &b)
         {
             warn!("cluster: can't record the published version: {e}");
         }
+    }
+
+    /// Persists the state, and keeps the blobs the history,
+    /// the inherited version, and the pin need (the snapshot's files hard-linked in).
+    fn persist(&mut self, filter: Option<&(FilterRef, Vec<(String, PathBuf)>)>) {
         let keep =
             usize::try_from(self.sources.config.load().cluster.rollout.history).unwrap_or(20);
         self.versions.trim(keep);
@@ -2044,6 +2115,22 @@ impl Primary {
                 return;
             }
         };
+        // REQ: CLU-005 (ADR-056) — the lease as it is now: gathering the content took a while.
+        if !self.cluster.may_publish() {
+            return;
+        }
+        let next = Published {
+            epoch,
+            seq,
+            config: g.config_hash.clone(),
+            filter: g.filter_version,
+            created_ms: now,
+            meta: g.meta_hash.clone(),
+            base: epoch_base,
+            identities: g.identities_hash.clone(),
+            acks: g.acks_hash.clone(),
+        };
+        self.record_published(&next);
         let to = match mode {
             Mode::Canary(peers) => {
                 let n = peers.len();
@@ -2057,6 +2144,7 @@ impl Primary {
                         epoch,
                         "cluster: no longer the primary of this epoch; not publishing"
                     );
+                    self.record_published(&self.last);
                     return;
                 }
                 if let Some(old) = self.ro.active.take() {
@@ -2108,6 +2196,7 @@ impl Primary {
                         epoch,
                         "cluster: no longer the primary of this epoch; not publishing"
                     );
+                    self.record_published(&self.last);
                     return;
                 }
                 if let Some(old) = self.ro.active.take() {
@@ -2171,17 +2260,7 @@ impl Primary {
                 ),
             );
         }
-        self.last = Published {
-            epoch,
-            seq,
-            config: g.config_hash.clone(),
-            filter: g.filter_version,
-            created_ms: now,
-            meta: g.meta_hash.clone(),
-            base: epoch_base,
-            identities: g.identities_hash.clone(),
-            acks: g.acks_hash.clone(),
-        };
+        self.last = next;
         self.persist(g.filter.as_ref());
         self.first = false;
         self.force = false;
@@ -2371,7 +2450,14 @@ impl Primary {
                 ));
             }
         };
+        let last = Published {
+            seq,
+            created_ms: now,
+            ..self.last.clone()
+        };
+        self.record_published(&last);
         if !self.cluster.publish_as(epoch, signed, canary.blobs) {
+            self.record_published(&self.last);
             return Err((
                 telltale_api::problem::Code::Conflict,
                 "this node isn't the primary of the epoch any more".into(),
@@ -2389,8 +2475,7 @@ impl Primary {
         self.stable_shared = canary.shared;
         self.ro.active = None;
         self.last_readings = Some(readings);
-        self.last.seq = seq;
-        self.last.created_ms = now;
+        self.last = last;
         self.cluster.set_local(|l| {
             l.applied_seq = seq;
             l.canary_of = 0;
@@ -2496,7 +2581,21 @@ impl Primary {
                 return Err((Code::Internal, format!("signing: {e}")));
             }
         };
+        let now = now_ms();
+        let last = Published {
+            epoch,
+            seq,
+            config: g.config_hash.clone(),
+            filter: g.filter_version,
+            created_ms: now,
+            meta: g.meta_hash.clone(),
+            base: self.last.base,
+            identities: g.identities_hash.clone(),
+            acks: g.acks_hash.clone(),
+        };
+        self.record_published(&last);
         if !self.cluster.publish_as(epoch, signed, blobs) {
+            self.record_published(&self.last);
             self.ro.pinned = previous_pin;
             return Err((
                 Code::Conflict,
@@ -2514,18 +2613,7 @@ impl Primary {
             .record(Self::entry(&m, rollout::outcome::PINNED_TO), usize::MAX);
         self.stable = (epoch, seq);
         self.stable_shared.clone_from(&g.shared);
-        let now = now_ms();
-        self.last = Published {
-            epoch,
-            seq,
-            config: g.config_hash.clone(),
-            filter: g.filter_version,
-            created_ms: now,
-            meta: g.meta_hash.clone(),
-            base: self.last.base,
-            identities: g.identities_hash.clone(),
-            acks: g.acks_hash.clone(),
-        };
+        self.last = last;
         self.cluster.set_local(|l| {
             l.applied_seq = seq;
             l.canary_of = 0;
@@ -3823,6 +3911,102 @@ mod tests {
         rollout::forget_own_pin(&cdir).unwrap();
         assert_eq!(files(), (None, false));
         rollout::forget_own_pin(&cdir).unwrap();
+    }
+
+    /// REQ: CLU-003 — a primary whose record of the last published version is lost or cut short (a
+    /// power cut) counts on from its version history, and keeps the epoch's base: started again at
+    /// the inherited version, it would publish a number the replicas already have.
+    #[tokio::test]
+    async fn clu_003_a_primary_without_its_published_record_counts_on() {
+        for lost in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            applied_version(dir.path(), &own_config(dir.path(), CLUSTER_PROXY), true);
+            let own = own_config(dir.path(), "");
+            publish_as_primary(dir.path(), &own).await;
+            let path = node::dir_of(dir.path()).join(PUBLISHED);
+            let read =
+                || -> Published { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+            let first = read();
+            assert_eq!((first.epoch, first.seq, first.base), (2, 8, Some((1, 7))));
+            if lost {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"").unwrap();
+            }
+            publish_as_primary(dir.path(), &own).await;
+            let next = read();
+            assert_eq!((next.epoch, next.seq, next.base), (2, 9, Some((1, 7))));
+        }
+    }
+
+    /// REQ: CLU-003 (ADR-051) — a former primary that comes back after two failovers keeps its
+    /// versions as a conflict: the newest epoch continued from another node's version, which says
+    /// nothing of them. Not when they are what the cluster has.
+    #[test]
+    fn clu_003_a_primary_back_after_two_failovers_keeps_its_versions() {
+        for (mine, kept) in [
+            (serde_json::json!({"cache": {"max_ttl": 60}}), 1),
+            (serde_json::json!({"cache": {"max_ttl": 90}}), 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let own = own_config(dir.path(), "");
+            let cdir = node::dir_of(dir.path());
+            std::fs::create_dir_all(&cdir).unwrap();
+            let store = BlobStore::open(dir.path()).unwrap();
+            let published = Published {
+                epoch: 1,
+                seq: 12,
+                ..Published::default()
+            };
+            std::fs::write(
+                cdir.join(PUBLISHED),
+                serde_json::to_vec(&published).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(cdir.join("published-config.json"), mine.to_string()).unwrap();
+            let bytes = br#"{"cache":{"max_ttl":90}}"#;
+            let config = blob_ref("config.json", bytes);
+            store.put(&config, bytes).unwrap();
+            let m = ClusterManifest {
+                epoch: 3,
+                seq: 15,
+                base: Some((2, 14)),
+                primary: "third".into(),
+                config,
+                ..ClusterManifest::default()
+            };
+            record_orphans(&cdir, &store, &m).unwrap();
+            let c = conflicts(&own);
+            assert_eq!(c.len(), kept, "{mine}");
+            if let Some(c) = c.first() {
+                assert_eq!((c.epoch, c.seq, c.base), (1, 12, (2, 14)));
+                assert_eq!(c.changed, ["cache.max_ttl"]);
+            }
+            assert!(!cdir.join(PUBLISHED).exists());
+        }
+    }
+
+    /// REQ: CLU-004, FLT-004 — installing a version's filter leaves the snapshot in use: a node that
+    /// stops before the version is recorded starts with it. It goes once the version is recorded.
+    #[test]
+    fn clu_004_the_snapshot_in_use_stays_until_the_version_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = own_config(dir.path(), "");
+        let store = BlobStore::open(dir.path()).unwrap();
+        let filter = |version: u64| {
+            let bytes = format!("{{\"version\":{version}}}").into_bytes();
+            let blob = blob_ref(MANIFEST, &bytes);
+            store.put(&blob, &bytes).unwrap();
+            FilterRef {
+                version,
+                blobs: vec![blob],
+            }
+        };
+        let old = install_filter(&own, &store, &filter(4)).unwrap();
+        let new = install_filter(&own, &store, &filter(5)).unwrap();
+        assert!(old.join(MANIFEST).exists() && new.join(MANIFEST).exists());
+        keep_only(&own, &new);
+        assert!(!old.exists() && new.join(MANIFEST).exists());
     }
 
     const GITOPS: &str = "[cluster]\nconfig_source = \"gitops\"\n";

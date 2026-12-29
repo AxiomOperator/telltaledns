@@ -428,6 +428,10 @@ pub(crate) async fn handle(
         )
         .hint("retry: the entry node asks the current primary")));
     }
+    // REQ: CLU-005 (ADR-056) — a command changes the cluster: not without the lease.
+    if matches!(call, Call::Command(_)) && !cluster.may_publish() {
+        return crate::forward::encode_answer::<()>(Err(crate::federated::no_lease()));
+    }
     match call {
         Call::Status => crate::forward::encode_answer(local.rollout_status().await),
         Call::Versions => crate::forward::encode_answer(local.cluster_versions().await),

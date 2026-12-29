@@ -325,7 +325,10 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
     it once per version, and again after each change of role: `this primary carries on from the
     cluster version it applied as a replica`, naming the sections of its file that aren't used;
   - every node follows it;
-  - an old primary that comes back steps down by itself when it sees the newer epoch;
+  - an old primary that comes back steps down by itself when it sees the newer epoch. Changes it
+    made that the cluster never took are listed under *Conflicts* on the Cluster page, also when the
+    role moved more than once while it was away (then any version of its own that differs from what
+    the cluster has now is listed);
   - for changes made in the UI or the API, every change is checked against that inherited version
     plus what the UI stored, and refused with the reason when the result wouldn't apply (such as a
     new device using an address another device already holds). Inherited devices, local names,
@@ -447,7 +450,7 @@ telltale cluster set-failover auto
 - **Never two primaries writing, while the voters' lists agree:** a voter votes once per epoch
   and won't vote for anyone else while the lease it granted runs. A primary that loses its
   majority (for example, cut off by a network split) stops taking changes before anyone else
-  can be elected. Proven by a simulator that runs 10,000 random partition, crash, and
+  can be elected, whether they are made on it or passed on by another node (503). Proven by a simulator that runs 10,000 random partition, crash, and
   clock-drift schedules on every CI run, with fixed sets of voters; see "Setting it up in
   order", below, for adding voters.
 - **A vote survives a power cut.** A voter writes a new vote to disk, and syncs the directory the
@@ -548,7 +551,8 @@ path = "telltale/shared.toml"             # the shared settings, in TelltaleDNS'
 - **Changes go through Git:** with a Git source the cluster is GitOps-managed, so the UI and
   API don't change shared settings (409 `gitops_managed`).
 - **Failover:** any eligible node with the same `[cluster.git]` can take over and keep
-  following the repository. A node configured with a different repository, ref, or path
+  following the repository: it carries on from the commit the cluster has, and checks the repository
+  at once. A node configured with a different repository, ref, or path
   refuses to fetch, since the cluster is pinned to its source.
 - No `git` program is needed: TelltaleDNS speaks Git's protocol over HTTPS and fetches only
   that one file.

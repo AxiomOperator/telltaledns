@@ -1145,6 +1145,12 @@ pub struct Cluster {
     pub(crate) election: Mutex<Option<crate::election::Elector>>,
     /// Whether this node may publish: a primary holding a valid lease (always, in manual mode).
     lease_ok: std::sync::atomic::AtomicBool,
+    /// REQ: CLU-005 (ADR-056) — when the lease ends, on the election clock (`u64::MAX`: no lease is
+    /// needed). `lease_ok` is set by the election's turns: a node that stalls has none.
+    lease_until: std::sync::atomic::AtomicU64,
+    /// The simulated clock of the election tests (0: the real one).
+    #[cfg(test)]
+    pub(crate) test_clock: std::sync::atomic::AtomicU64,
     failover_view: Mutex<crate::failover::FailoverView>,
     /// Bumped when this node's certificate is renewed: TLS settings are rebuilt (T5.4c).
     cert_gen: AtomicU64,
@@ -1225,6 +1231,9 @@ impl Cluster {
             election: Mutex::new(None),
             // ADR-056 — a primary in automatic failover waits for its first renewal.
             lease_ok: std::sync::atomic::AtomicBool::new(!wait_for_lease),
+            lease_until: std::sync::atomic::AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            test_clock: std::sync::atomic::AtomicU64::new(0),
             failover_view: Mutex::new(crate::failover::FailoverView::default()),
             cert_gen: AtomicU64::new(0),
             bootstrap: std::sync::OnceLock::new(),
@@ -1436,9 +1445,32 @@ impl Cluster {
     }
 
     /// Whether this node may publish configuration now (ADR-056): in automatic failover, only a
-    /// primary whose lease holds.
+    /// primary whose lease holds, by the clock at this moment.
     pub fn may_publish(&self) -> bool {
         self.lease_ok.load(std::sync::atomic::Ordering::Acquire)
+            && self.lease_now() < self.lease_until.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)] // the tests' clock is the node's own
+    fn lease_now(&self) -> u64 {
+        crate::clock::now_ms()
+    }
+
+    #[cfg(test)]
+    fn lease_now(&self) -> u64 {
+        match self.test_clock.load(std::sync::atomic::Ordering::Acquire) {
+            0 => crate::clock::now_ms(),
+            t => t,
+        }
+    }
+
+    /// REQ: CLU-005 (ADR-056) — [`Self::set_lease_ok`] for a lease that ends at `until` (election
+    /// clock).
+    pub(crate) fn set_lease(&self, ok: bool, until: u64) {
+        self.lease_until
+            .store(until, std::sync::atomic::Ordering::Release);
+        self.set_lease_ok(ok);
     }
 
     pub(crate) fn set_lease_ok(&self, ok: bool) {
