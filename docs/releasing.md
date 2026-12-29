@@ -21,7 +21,12 @@ does, what to check, and what to do when a step fails. Decision record: ADR-097.
 - `install.sh` and `telltale self-update` take the **latest release** for `stable` (GitHub's
   `releases/latest`, which skips prereleases) and the `edge` prerelease for `--edge` /
   `--channel edge`. Both verify `SHA256SUMS` against the release key; an unsigned release
-  isn't installable.
+  isn't installable. The systemd units and the starter config are release assets under the
+  same signature (ADR-337).
+- **Edge is published only after CI passed** on the same commit (`.github/scripts/wait-for-ci.sh`,
+  up to 100 minutes): nodes on the edge channel install it by themselves. When CI fails or never
+  ran, the image workflow fails and `edge` stays at the commit before; re-run CI, then the image
+  workflow (ADR-336).
 - `:sha-<7 chars>` images are immutable. Pin one (with chart `X.Y.Z-edge.N`) to deploy a
   specific edge build through GitOps.
 - What users are told about compatibility and going back is on [Stability and
@@ -131,5 +136,8 @@ pull request into `main` (or push to `main` as an administrator), and check with
   publishes nothing. The public half lives in `deploy/release/telltale-release.pub`,
   `crates/telltale/src/selfupdate.rs`, and `deploy/systemd/install.sh`. A new key means
   updating all three.
+- **The workflows' actions are pinned to commits**, with the version in a comment, and the
+  Dockerfile's base images to digests. Dependabot moves both. `dtolnay/rust-toolchain` has no
+  versions: move its commit by hand, with the Rust version.
 - **The `edge` prerelease is deleted and re-created** by each push to `main`. A superseded
   run steps aside instead of racing the newer one. It never affects "latest".

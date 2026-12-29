@@ -150,4 +150,32 @@ why=$(run chan "" 'telltale 0.7.0 (commit 1234567, built 2026-11-16T00:00:00Z, c
 grep -q -- '--stable) CHANNEL=stable; CHANNEL_FLAG=stable ;;' deploy/systemd/install.sh || fail "install.sh has no --stable"
 ok "--cluster-updates over an edge build needs --edge or --stable"
 
+# REQ: OPS-004, NFR-005 (ADR-337) — away from a checkout, the units and the starter config come from the release,
+# checked against its signed SHA256SUMS; a changed one is refused. A release without them: from its tag.
+sed -n '/^release_file() {/,/^}/p' deploy/systemd/install.sh > "$T/file.sh"
+[ -s "$T/file.sh" ] || fail "release_file isn't in install.sh"
+mkdir -p "$T/rel" "$T/raw" "$T/alone"
+files() { # sums-file version-line path: runs release_file with a fake `fetch` (URLs are paths under $T)
+  rm -rf "$T/tmp"; mkdir "$T/tmp"; cp "$1" "$T/tmp/SHA256SUMS"
+  TMP="$T/tmp" HERE="$T/alone" BASE="$T/rel" REPO_RAW="$T/raw" VERSION_LINE="$2" UI_LANG=en sh -c 'set -eu
+    say() { printf "==> %s\n" "$*"; }; die() { printf "error: %s\n" "$*" >&2; exit 1; }
+    fetch() { echo "fetched $1"; cp "$1" "$2"; }
+    . "$1"; . "$2"; release_file "$3"' sh "$T/i18n.sh" "$T/file.sh" "$3" 2>&1
+}
+echo '# the unit' > "$T/rel/telltale.service"; echo '# the config' > "$T/rel/telltale.toml"
+(cd "$T/rel" && sha256sum telltale.service telltale.toml) > "$T/signed"; : > "$T/none"
+rel='telltale 0.16.0 (commit 1234567, built 2026-12-29T00:00:00Z, channel stable, x86_64-unknown-linux-musl)'
+out=$(files "$T/signed" "$rel" deploy/systemd/telltale.service) || fail "a signed unit: $out"
+[ "$out" = "fetched $T/rel/telltale.service" ] || fail "a signed unit: $out"
+cmp -s "$T/rel/telltale.service" "$T/tmp/telltale.service" || fail "a signed unit: not in place"
+files "$T/signed" "$rel" deploy/compose/telltale.toml >/dev/null || fail "a signed starter config"
+echo '# changed' >> "$T/rel/telltale.service"
+if out=$(files "$T/signed" "$rel" deploy/systemd/telltale.service); then fail "a changed unit was taken: $out"; fi
+for ref in v0.16.0 main; do mkdir -p "$T/raw/$ref/deploy/systemd"; echo "# $ref" > "$T/raw/$ref/deploy/systemd/telltale.service"; done
+files "$T/none" "$rel" deploy/systemd/telltale.service >/dev/null || fail "an older release"
+[ "$(cat "$T/tmp/telltale.service")" = '# v0.16.0' ] || fail "an older release: not from its tag"
+files "$T/none" "$edge" deploy/systemd/telltale.service >/dev/null || fail "an older edge build"
+[ "$(cat "$T/tmp/telltale.service")" = '# main' ] || fail "an older edge build: not from main"
+ok "the units and the starter config are checked against the release's signature"
+
 echo "PASS ($n checks)"

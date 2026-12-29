@@ -56,7 +56,7 @@
 # turning the stub listener off; default 15).
 set -eu
 
-REPO_RAW="https://raw.githubusercontent.com/paimonsoror/telltaledns/main"
+REPO_RAW="https://raw.githubusercontent.com/paimonsoror/telltaledns"
 # Run from a checkout (or the tests), the unit and starter config come from next to this script.
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PUBKEY_DEFAULT="RWQSVukPYI4mZximvuqnLSiH56cyTwz6uEWQEFyWDhqvpBHC8DdyYK5T"
@@ -258,6 +258,7 @@ msg_en() {
     err_checksum) printf 'checksum mismatch for %s: not installing' "$2" ;;
     err_binary_runs) printf "%s" "the downloaded binary doesn't run on this machine" ;;
     say_verified) printf 'Verified %s (signature and SHA-256)' "$2" ;;
+    say_unsigned_file) printf 'This release has no signed copy of %s: taking it from the repository (%s)' "$2" "$3" ;;
     say_update_channel) printf 'Update channel: %s (from %s)' "$2" "$3" ;;
     channel_from_edge) printf '%s' '--edge' ;;
     channel_from_version) printf '%s' 'the version installed; --edge sets edge' ;;
@@ -445,6 +446,7 @@ msg_zh_hans() {
     err_checksum) printf '%s 的校验和不匹配：不安装' "$2" ;;
     err_binary_runs) printf '%s' '下载的二进制文件无法在此机器上运行' ;;
     say_verified) printf '已验证 %s（签名和 SHA-256）' "$2" ;;
+    say_unsigned_file) printf '此版本没有 %s 的签名副本：从代码仓库（%s）获取' "$2" "$3" ;;
     say_update_channel) printf '更新通道：%s（来自 %s）' "$2" "$3" ;;
     channel_from_edge) printf '%s' '--edge' ;;
     channel_from_version) printf '%s' '所安装的版本；--edge 会设为 edge' ;;
@@ -1213,6 +1215,27 @@ want="$(awk -v a="$ASSET" '$2 == a || $2 == "*" a { print $1 }' "$TMP/SHA256SUMS
 [ -n "$want" ] || die_msg err_no_checksum "$ASSET"
 got="$(sha256sum "$TMP/$ASSET" | cut -d' ' -f1)"
 [ "$want" = "$got" ] || die_msg err_checksum "$ASSET"
+
+# REQ: OPS-004, NFR-005 (ADR-337) — the unit files and the starter config go on the machine as root's, so they
+# are checked like the binary: from the same release, under the same signature. Next to this script
+# (a checkout, the tests) they are taken from there. A release from before they were signed has no
+# entry for them: then they come from that release's tag, not from what main holds today.
+release_file() { # path-in-the-repository → $TMP/<its name>
+  _name="${1##*/}"
+  if [ "$_name" = telltale.toml ]; then _near="$HERE/../compose/$_name"; else _near="$HERE/$_name"; fi
+  if [ -f "$_near" ]; then cp "$_near" "$TMP/$_name"; return 0; fi
+  _want="$(awk -v a="$_name" '$2 == a || $2 == "*" a { print $1 }' "$TMP/SHA256SUMS")"
+  if [ -z "$_want" ]; then
+    _ref="$(printf '%s\n' "$VERSION_LINE" | awk '{ print $2 }')"
+    case "$_ref" in [0-9]*-*|dev|'') _ref=main ;; *) _ref="v$_ref" ;; esac
+    say_msg say_unsigned_file "$_name" "$_ref"
+    fetch "$REPO_RAW/$_ref/$1" "$TMP/$_name"
+    return 0
+  fi
+  fetch "$BASE/$_name" "$TMP/$_name"
+  [ "$_want" = "$(sha256sum "$TMP/$_name" | cut -d' ' -f1)" ] || die_msg err_checksum "$_name"
+}
+
 chmod 755 "$TMP/$ASSET"
 "$TMP/$ASSET" --version >/dev/null || die_msg err_binary_runs
 VERSION_LINE="$("$TMP/$ASSET" --version)"
@@ -1243,16 +1266,14 @@ install -d -m 0750 -o root -g telltale /etc/telltale
 if [ ! -f /etc/telltale/telltale.toml ]; then
   say_msg say_writing_config
   if [ "$GUIDED" = yes ]; then write_config "$TMP/telltale.toml"
-  elif [ -f "$HERE/../compose/telltale.toml" ]; then cp "$HERE/../compose/telltale.toml" "$TMP/telltale.toml"
-  else fetch "$REPO_RAW/deploy/compose/telltale.toml" "$TMP/telltale.toml"; fi
+  else release_file deploy/compose/telltale.toml; fi
   install -m 0640 -o root -g telltale "$TMP/telltale.toml" /etc/telltale/telltale.toml
 fi
 "$PREFIX/bin/telltale" config check /etc/telltale/telltale.toml >/dev/null \
   || die_msg err_config_check
 
 UNIT=/etc/systemd/system/telltale.service
-if [ -f "$HERE/telltale.service" ]; then cp "$HERE/telltale.service" "$TMP/telltale.service"
-else fetch "$REPO_RAW/deploy/systemd/telltale.service" "$TMP/telltale.service"; fi
+release_file deploy/systemd/telltale.service
 sed -e "s#/usr/local/bin/telltale#$PREFIX/bin/telltale#" \
   -e "s#^Environment=TELLTALE_UPDATE_CHANNEL=.*#Environment=TELLTALE_UPDATE_CHANNEL=$UPDATE_CHANNEL#" \
   "$TMP/telltale.service" > "$UNIT"
@@ -1260,8 +1281,7 @@ sed -e "s#/usr/local/bin/telltale#$PREFIX/bin/telltale#" \
 # REQ: OPS-014 (ADR-182) — the root update service for versions the cluster asks for (off until
 # enabled), written for this node's data directory, channel, and API address.
 for u in telltale-update.path telltale-update.service; do
-  if [ -f "$HERE/$u" ]; then cp "$HERE/$u" "$TMP/$u"
-  else fetch "$REPO_RAW/deploy/systemd/$u" "$TMP/$u"; fi
+  release_file "deploy/systemd/$u"
 done
 HEALTH_KNOWN=no
 UPDATE_HEALTH_URL=
@@ -1438,6 +1458,27 @@ node_ready() {
   else systemctl is-active --quiet telltale; fi
 }
 
+# REQ: OPS-004 — where this machine's own lookups go once the stub listener is off: an address of $1 (the
+# ones TelltaleDNS binds on port 53, one per line) that it answers on. Loopback when it listens on every address or
+# on loopback, else the first it has. Prints nothing when it isn't on port 53 at all.
+own_resolver() { # binds
+  case "
+$1
+" in
+    *"
+*
+"*|*"
+0.0.0.0
+"*|*"
+::
+"*|*"
+127.0.0.1
+"*) echo 127.0.0.1 ;;
+    *) printf '%s\n' "$1" | head -n 1 ;;
+  esac
+}
+RESOLVER_CHANGED=no
+
 # systemd-resolved's stub listener holds 127.0.0.53:53, which blocks binding 0.0.0.0:53.
 if systemctl is-active --quiet systemd-resolved 2>/dev/null \
    && ! grep -qs '^DNSStubListener=no' /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf; then
@@ -1445,17 +1486,23 @@ if systemctl is-active --quiet systemd-resolved 2>/dev/null \
     msgf ask_disable_stub
     stub_answer
   fi
-  if [ "$DISABLE_STUB" = yes ]; then
+  RESOLVER_IP="$(own_resolver "$(port53_binds /etc/telltale/telltale.toml)")"
+  if [ "$DISABLE_STUB" = yes ] && [ -z "$RESOLVER_IP" ]; then
+    # Nothing of ours needs port 53, and nothing would answer this machine's lookups.
+    say_msg say_no_listener
+    say_msg say_leaving_resolved
+  elif [ "$DISABLE_STUB" = yes ]; then
     say_msg say_turning_off
     install -d /etc/systemd/resolved.conf.d
     # REQ: OPS-004 (T9.21) — what /etc/resolv.conf was, so --uninstall can put it back.
     if [ -L /etc/resolv.conf ]; then was="$(readlink /etc/resolv.conf)"
     elif [ -f /etc/resolv.conf ]; then cp -p /etc/resolv.conf "$RESOLV_BACKUP"; was=file
     else was=; fi
-    printf '# Written by TelltaleDNS install.sh; install.sh --uninstall removes it.\n# resolv.conf was: %s\n[Resolve]\nDNSStubListener=no\nDNS=127.0.0.1\n' \
-      "$was" > "$RESOLVED_DROPIN"
+    printf '# Written by TelltaleDNS install.sh; install.sh --uninstall removes it.\n# resolv.conf was: %s\n[Resolve]\nDNSStubListener=no\nDNS=%s\n' \
+      "$was" "$RESOLVER_IP" > "$RESOLVED_DROPIN"
     ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
     systemctl restart systemd-resolved
+    RESOLVER_CHANGED=yes
     WAIT_PORT53=yes   # checked before the service starts, below
   else
     say_msg say_leaving_resolved
@@ -1472,7 +1519,7 @@ if [ "$START" = yes ]; then
   # (`enable --now` followed by `restart` started it twice within milliseconds: two of systemd's
   # five starts per ten seconds, and the first instance killed before it handled SIGTERM.)
   systemctl enable telltale >/dev/null 2>&1 || true
-  systemctl restart telltale
+  systemctl restart telltale || true   # the check below says what is wrong
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     node_ready && break
     sleep 1
@@ -1493,6 +1540,9 @@ if [ "$START" = yes ]; then
       systemctl disable --now telltale-update.path >/dev/null 2>&1 || true
       msg say_cluster_off "${UPDATE_HEALTH_URL:-$(msg val_the_node)}" >&2
     fi
+    # REQ: OPS-004 — this machine's lookups were just pointed at a service that doesn't answer: back to
+    # what they were. (If it comes up later it answers on the stub's address too.)
+    if [ "$RESOLVER_CHANGED" = yes ]; then restore_resolver; fi
     die_msg err_not_ready
   fi
   ip="$(hostname -I 2>/dev/null | cut -d' ' -f1)"

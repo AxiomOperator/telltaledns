@@ -487,6 +487,9 @@ TREE="$T/tree"
 sed -n '/^# END port53-wait/,$p' "$INSTALL" > "$T/tail.raw"
 [ -s "$T/tail.raw" ] || fail "ops_004_install_call_sites: $INSTALL has no port53-wait END marker"
 sed "s#/etc/#$TREE/etc/#g; s#/run/#$TREE/run/#g" "$T/tail.raw" > "$T/tail.sh"
+# What puts the resolver back is defined earlier in the script.
+sed -n '/^restore_resolver() {/,/^}/p' "$INSTALL" | sed "s#/etc/#$TREE/etc/#g; s#/run/#$TREE/run/#g" > "$T/restore.sh"
+[ -s "$T/restore.sh" ] || fail "ops_004_install_call_sites: $INSTALL has no restore_resolver"
 "$SH" -n "$T/tail.sh" || fail "ops_004_install_call_sites: the rest of $INSTALL isn't valid sh"
 if grep -nE '(^|[^A-Za-z0-9_./-])/(etc|run|var|usr|opt|home|root|sys|boot|lib|bin|sbin|srv|mnt|media)/' "$T/tail.sh" >&2; then
   fail "ops_004_install_call_sites: the rest of $INSTALL names a system path the test doesn't move into its temp tree (see above)"
@@ -500,6 +503,7 @@ case "$*" in
   "show -p MainPID telltale")
     c=$(cat "$FAKE/checks" 2>/dev/null || echo 0)
     if [ -f "$FAKE/mainpid_after" ] && [ "$c" -ge 1 ]; then echo "MainPID=$(cat "$FAKE/mainpid_after")"; else echo "MainPID=$(cat "$FAKE/mainpid")"; fi ;;
+  "restart telltale") [ ! -f "$FAKE/restart_fails" ]; exit ;;
   "is-active --quiet systemd-resolved") [ ! -f "$FAKE/resolved_inactive" ]; exit ;;
 esac
 exit 0
@@ -535,7 +539,7 @@ tail_run() {
       # as before), unless a test says otherwise.
       : "${CLUSTER_UPDATES:=no}" "${HEALTH_KNOWN:=no}" "${UPDATE_CHANNEL:=stable}"
       UPDATE_HEALTH_URL=${UPDATE_HEALTH_URL-}
-      . "$1"; . "$3"; . "$2"' sh "$T/lib.sh" "$T/tail.sh" "$T/i18n.sh" < /dev/null 2>&1)
+      . "$1"; . "$3"; . "$4"; . "$2"' sh "$T/lib.sh" "$T/tail.sh" "$T/i18n.sh" "$T/restore.sh" < /dev/null 2>&1)
   RC=$?
   set -e
 }
@@ -602,6 +606,51 @@ tail_run DISABLE_STUB=yes START=yes TELLTALE_PORT_WAIT=1
 l_start=$(call_line 'systemctl restart telltale'); last_ss=$(ss_last)
 [ "$last_ss" -lt "$l_start" ] || fail "ops_004_install_starts_once_even_when_port_53_stays_held: it looked at the sockets after the start: $(cat "$FAKE/calls")"
 ok ops_004_install_starts_once_even_when_port_53_stays_held
+# This run turned the stub off and the service doesn't answer: the machine's lookups go back to where
+# they went before, and no drop-in is left. A failed `restart` ends the same way.
+restored() { # name
+  { [ "$RC" = 1 ] && has "the service didn't become ready" && [ ! -e "$TREE/etc/systemd/resolved.conf.d/telltale.conf" ] \
+    && [ "$(readlink "$TREE/etc/resolv.conf")" = "$TREE/run/systemd/resolve/stub-resolv.conf" ] \
+    && [ "$(call_count 'systemctl restart systemd-resolved')" = 2 ]; } \
+    || fail "ops_004_a_failed_install_restores_the_resolver: $1: rc=$RC: $OUT $(cat "$FAKE/calls")"
+}
+fixture 0 "$DEFAULT_CONFIG"; tail_tree; touch "$FAKE/health_fails"
+tail_run DISABLE_STUB=yes START=yes TELLTALE_PORT_WAIT=1
+restored "not ready"
+fixture 0 "$DEFAULT_CONFIG"; tail_tree; touch "$FAKE/health_fails" "$FAKE/restart_fails"
+tail_run DISABLE_STUB=yes START=yes TELLTALE_PORT_WAIT=1
+restored "restart fails"
+rm -f "$FAKE/restart_fails"
+fixture 0 "$DEFAULT_CONFIG"; tail_tree; touch "$FAKE/health_fails"
+printf '[Resolve]\nDNSStubListener=no\n' > "$TREE/etc/systemd/resolved.conf.d/telltale.conf"
+tail_run DISABLE_STUB=yes START=yes                                 # turned off by an earlier run: left alone
+{ [ "$RC" = 1 ] && [ -e "$TREE/etc/systemd/resolved.conf.d/telltale.conf" ]; } \
+  || fail "ops_004_a_failed_install_restores_the_resolver: an earlier run's: rc=$RC: $OUT"
+ok ops_004_a_failed_install_restores_the_resolver
+# The machine's own lookups go to an address the service listens on; with none on port 53, the stub stays.
+listen_on() { # addr...
+  printf 'config_version = 1\n'
+  for a in "$@"; do printf '\n[[listen]]\nproto = "udp"\naddr = "%s"\n' "$a"; done
+}
+own_dns() { # expected address...
+  local want=$1; shift
+  fixture 0 "$(listen_on "$@")"; tail_tree
+  tail_run DISABLE_STUB=yes START=yes TELLTALE_PORT_WAIT=1
+  { [ "$RC" = 0 ] && grep -qx "DNS=$want" "$TREE/etc/systemd/resolved.conf.d/telltale.conf"; } \
+    || fail "ops_004_the_machine_asks_an_address_the_service_listens_on: $* -> $want: rc=$RC: $OUT $(cat "$TREE/etc/systemd/resolved.conf.d/telltale.conf")"
+}
+own_dns 127.0.0.1 0.0.0.0:53
+own_dns 127.0.0.1 '[::]:53'
+own_dns 192.0.2.10 192.0.2.10:53
+own_dns 192.0.2.10 192.0.2.10:53 192.0.2.11:53
+own_dns 127.0.0.1 192.0.2.10:53 127.0.0.1:53
+own_dns 2001:db8::5 '[2001:db8::5]:53'
+fixture 0 "$(listen_on 0.0.0.0:5353)"; tail_tree
+tail_run DISABLE_STUB=yes START=yes
+{ [ "$RC" = 0 ] && has "Leaving systemd-resolved as is" && [ ! -e "$TREE/etc/systemd/resolved.conf.d/telltale.conf" ] \
+  && [ "$(call_count 'systemctl restart systemd-resolved')" = 0 ]; } \
+  || fail "ops_004_the_machine_asks_an_address_the_service_listens_on: port 5353: rc=$RC: $OUT"
+ok ops_004_the_machine_asks_an_address_the_service_listens_on
 # T7: REQ: OPS-014 (ADR-182) — with --cluster-updates the update service is turned on only after
 # the one start, once the node answers at the health check's address; when it doesn't, it is
 # turned off and the run fails, and the one start is still the only one.

@@ -7525,3 +7525,31 @@ REQ: OBS-003, OBS-004, API-006.
 **Consequences:** one address gets at most 224 connections. A proxy in front of the API counts as one address. Nine or more allowed addresses together can still fill a listener.
 
 REQ: NFR-001, API-003, OPS-009.
+
+## ADR-336 — Edge builds are published only from commits CI passed (Proposed)
+
+**Context:** OPS-004, NFR-005. A push to `main` started CI and the image workflow at the same time. The image workflow published the `edge` image, chart and signed binaries whatever CI said, and nodes on the edge channel install new builds by themselves. A commit that failed its tests could answer a home's DNS before anyone saw the failure.
+
+**Decision:** on `main`, the image workflow builds and smoke-tests as before, then waits for the CI run of the same commit and publishes only if it succeeded. No run, a failed one, or none finished within 100 minutes fails the workflow, and `edge` stays where it was. Tags don't wait: the release workflow checks CI on the commit before it tags.
+
+**Alternatives:**
+- *Start the image workflow when CI completes (`workflow_run`):* the run would no longer show on the commit, and the build would start only after CI, which makes edge later still.
+- *A soak time for edge nodes:* it delays a bad build and doesn't stop it.
+
+**Consequences:** edge comes later by the time CI takes beyond the build. A flaky CI failure holds edge back until CI is run again. The waiting job uses runner minutes.
+
+REQ: OPS-004, NFR-005.
+
+## ADR-337 — The installer's unit files and starter config are signed release assets (Proposed)
+
+**Context:** OPS-004, NFR-005. `install.sh` checked the binary against the release's signature, but took the systemd units and the starter config from the head of `main`, unsigned, also for a stable release. Those files run as root or say what the service may do, and a unit from `main` can name options the released binary doesn't have.
+
+**Decision:** the four files are release assets and are listed in the signed `SHA256SUMS`. `install.sh` checks them as it checks the binary, and stops on a mismatch. When the signed list doesn't name a file (a release from before this), the file comes from that release's tag, or from `main` for an edge build, and the installer says so.
+
+**Alternatives:**
+- *Put the files inside the binary (`telltale install-files`):* one asset fewer, but releases that already exist would still need the fallback, and the installer's tests read the files from the checkout.
+- *Refuse releases without signed copies:* the newest stable release would not install until the next one.
+
+**Consequences:** the fallback can go once no supported release needs it. `verify.sh` checks the new assets after each release.
+
+REQ: OPS-004, NFR-005.

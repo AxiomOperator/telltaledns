@@ -42,6 +42,14 @@ for t in x86_64-linux aarch64-linux armv7-linux; do
   # REQ: OPS-013 — the debug file of each binary is published and signed with the rest.
   grep -q " telltale-$t.debug.zst\$" "$tmp/SHA256SUMS" || bad "no debug file telltale-$t.debug.zst in SHA256SUMS"
 done
+# REQ: OPS-004 (ADR-337) — what install.sh puts beside the binary is published and signed with it.
+for f in telltale.service telltale-update.path telltale-update.service telltale.toml; do
+  if curl -fsSL --retry 3 -o "$tmp/$f" "$base/$f" && (cd "$tmp" && grep " $f\$" SHA256SUMS | sha256sum -c --quiet -); then
+    ok "$f matches SHA256SUMS"
+  else
+    bad "$f is missing or doesn't match SHA256SUMS"
+  fi
+done
 grep -q "\"channel\": \"stable\"" "$tmp/releases.json" && grep -q "\"version\": \"$v\"" "$tmp/releases.json" &&
   ok "releases.json: channel stable, version $v" || bad "releases.json isn't stable $v"
 chmod +x "$tmp/telltale-x86_64-linux"
