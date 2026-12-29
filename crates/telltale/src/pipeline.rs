@@ -934,6 +934,13 @@ fn bogus_text(code: u16) -> &'static str {
     }
 }
 
+/// The lists of a matcher's snapshot, by ID.
+fn list_names(m: &Matcher) -> Vec<&str> {
+    m.snapshot().map_or_else(Vec::new, |s| {
+        s.manifest.lists.iter().map(|l| l.name.as_str()).collect()
+    })
+}
+
 impl Pipeline {
     pub(crate) fn new(
         settings: Settings,
@@ -1169,8 +1176,9 @@ impl Pipeline {
             // The same for the upstream histograms, by upstream ID (an upstream's place in the
             // configuration), when the reload builds a new router.
             if !Arc::ptr_eq(&current.router, &router) {
-                agg.exported
-                    .reupstream(&upstreams(&current.router), &upstreams(&router));
+                let (from, to) = (upstreams(&current.router), upstreams(&router));
+                agg.exported.reupstream(&from, &to);
+                self.quality.reupstream(&from, &to);
             }
             // REQ: OBS-001 (ADR-218) — the devices recognized by client ID by the new list from
             // now on; a query from before still counts by the list it was identified with (the
@@ -1225,12 +1233,24 @@ impl Pipeline {
         let state = self.state.load();
         let clients = Arc::clone(&state.policy.clients);
         let sched = self.schedules.load();
-        retire(self.filter.swap(Some(Arc::new(FilterState::new(
+        let next = Arc::new(FilterState::new(
             matcher,
             clients,
             &sched,
             &state.policy.shadow_lists,
-        )))));
+        ));
+        // REQ: OBS-005 (issue #108) — the blocks counted per list follow the list's name to its place in
+        // the new snapshot, in one step with the swap (as the groups' do in `reload`).
+        let old = {
+            let mut agg = self.telemetry.aggregates();
+            let before = self.filter.load_full();
+            if let Some(before) = &before {
+                agg.exported
+                    .relist(&list_names(&before.matcher), &list_names(&next.matcher));
+            }
+            self.filter.swap(Some(next))
+        };
+        retire(old);
     }
 
     /// The current routing/policy state.
@@ -1843,8 +1863,17 @@ impl Pipeline {
     /// form on the stack (the engine tables only hold letters, digits, and hyphens, so a label
     /// with anything else can't match), which is what the groups that use this feature (the
     /// kids' devices, typically) pay per query (review 02-06). Shared with `explain` (FLT-013).
+    ///
+    /// Only for what leads to the engine's addresses: `MX google.com` or `TXT yandex.ru` answered with
+    /// the search host's name would lose the domain's mail records.
     pub(crate) fn safe_search_target(q: &Query<'_>, group: &Group) -> Option<NameBuf> {
         let youtube = group.safe_search?;
+        if !matches!(
+            q.qtype,
+            rtype::A | rtype::AAAA | rtype::CNAME | rtype::HTTPS | rtype::SVCB | rtype::ANY
+        ) {
+            return None;
+        }
         // A wire name is at most 255 bytes, its presentation form at most 253.
         let mut buf = [0u8; 255];
         let mut n = 0;
@@ -5099,6 +5128,40 @@ groups = ["kids"]
         ] {
             let r = ask_from(&p, "10.0.0.5", name, rtype::A);
             assert!(contains(&r, &[198, 51, 100, last]), "{name}");
+        }
+    }
+
+    /// REQ: FLT-011 — safe search changes what leads to an engine's addresses, and nothing else: a domain
+    /// that is also a mail domain keeps its MX and TXT records.
+    #[test]
+    fn flt_011_safe_search_leaves_mail_records_alone() {
+        let p = pipeline_with(
+            &format!("{UPSTREAM}[[group]]\nname = \"default\"\nsafe_search = true\n"),
+            "||nothing.example^\n",
+        );
+        let st = p.current();
+        let group = st
+            .policy
+            .clients
+            .groups()
+            .iter()
+            .find(|g| g.safe_search.is_some())
+            .unwrap();
+        let target = |qtype: u16| {
+            let req = query("yandex.ru", qtype, false);
+            Pipeline::safe_search_target(&parse_query(&req).unwrap(), group).is_some()
+        };
+        for t in [
+            rtype::A,
+            rtype::AAAA,
+            rtype::CNAME,
+            rtype::HTTPS,
+            rtype::SVCB,
+        ] {
+            assert!(target(t), "type {t}");
+        }
+        for t in [rtype::MX, rtype::TXT, rtype::NS, rtype::SOA, rtype::DS] {
+            assert!(!target(t), "type {t}");
         }
     }
 

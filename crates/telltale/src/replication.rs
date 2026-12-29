@@ -1419,6 +1419,10 @@ struct Published {
     /// REQ: OBS-014 — hash of the published acknowledged anomalies.
     #[serde(default)]
     acks: String,
+    /// REQ: CLU-013 — it went to the canaries only. The rollout's own state is written after it: when a
+    /// power cut loses that, this still says that the version isn't for everyone yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    canary: bool,
 }
 
 impl Published {
@@ -1652,6 +1656,9 @@ impl Primary {
                 seq = a.version.1,
                 "cluster: the rollout in progress starts again after the restart"
             );
+        }
+        if last.canary && ro.pinned.is_none() {
+            force = true;
         }
         let pin_over = Self::open_pin(&cdir, &last, &versions, inherited.as_ref(), &mut ro);
         let stable = (last.epoch, last.seq);
@@ -2129,6 +2136,7 @@ impl Primary {
             base: epoch_base,
             identities: g.identities_hash.clone(),
             acks: g.acks_hash.clone(),
+            canary: matches!(mode, Mode::Canary(_)),
         };
         self.record_published(&next);
         let to = match mode {
@@ -2453,6 +2461,7 @@ impl Primary {
         let last = Published {
             seq,
             created_ms: now,
+            canary: false,
             ..self.last.clone()
         };
         self.record_published(&last);
@@ -2592,6 +2601,7 @@ impl Primary {
             base: self.last.base,
             identities: g.identities_hash.clone(),
             acks: g.acks_hash.clone(),
+            canary: false,
         };
         self.record_published(&last);
         if !self.cluster.publish_as(epoch, signed, blobs) {
@@ -3936,6 +3946,25 @@ mod tests {
             publish_as_primary(dir.path(), &own).await;
             let next = read();
             assert_eq!((next.epoch, next.seq, next.base), (2, 9, Some((1, 7))));
+        }
+    }
+
+    /// REQ: CLU-013, CLU-003 — a power cut that keeps the record of a canary's version and loses the
+    /// rollout's state: the version is taken up as a canary's again, not as one everyone has.
+    #[tokio::test]
+    async fn clu_013_a_canary_is_not_forgotten_with_the_rollouts_state() {
+        for canary in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            applied_version(dir.path(), &own_config(dir.path(), CLUSTER_PROXY), true);
+            publish_as_primary(dir.path(), &own_config(dir.path(), "")).await;
+            let path = node::dir_of(dir.path()).join(PUBLISHED);
+            let read = std::fs::read(&path).unwrap();
+            let mut last: Published = serde_json::from_slice(&read).unwrap();
+            assert!(!last.canary, "for everyone");
+            last.canary = canary;
+            std::fs::write(&path, serde_json::to_vec(&last).unwrap()).unwrap();
+            let src = Arc::new(crate::http::tests::sources_in(dir.path()));
+            assert_eq!(publisher(dir.path(), &src).force, canary);
         }
     }
 

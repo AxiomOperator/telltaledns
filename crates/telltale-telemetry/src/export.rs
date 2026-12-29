@@ -240,6 +240,40 @@ impl Exported {
         }
     }
 
+    /// REQ: OBS-005 (issue #108) — [`Self::regroup`] for list IDs (a list's place in the snapshot's
+    /// manifest), for a snapshot with other lists (`old` and `new`: the list names by ID, before and
+    /// after): a list that was disabled or removed takes its blocks along, instead of handing them to
+    /// the next one. The blocks no list decided stay. The same lists move nothing. Snapshot changes only.
+    pub fn relist(&mut self, old: &[&str], new: &[&str]) {
+        if old == new {
+            return;
+        }
+        let mut index: HashMap<&str, u16> = HashMap::with_capacity(new.len());
+        for (i, name) in new.iter().enumerate() {
+            if let Ok(i) = u16::try_from(i) {
+                index.entry(*name).or_insert(i);
+            }
+        }
+        let blocked = std::mem::take(&mut self.blocked);
+        self.blocked.reserve(blocked.len());
+        for ((group, list), n) in blocked {
+            let to = if matches!(
+                list,
+                LIST_NONE | LIST_QUICK | LIST_SCHEDULE | LIST_ANSWER_IP
+            ) {
+                Some(list)
+            } else {
+                old.get(usize::from(list))
+                    .and_then(|name| index.get(name))
+                    .copied()
+            };
+            if let Some(list) = to {
+                let total = self.blocked.entry((group, list)).or_insert(0);
+                *total = total.saturating_add(n);
+            }
+        }
+    }
+
     /// REQ: OBS-005 (issue #108) — [`Self::regroup`] for upstream IDs (an upstream's place in
     /// the configuration, from 1), for a reload that builds a new router (`old` and `new`: each
     /// upstream's ID and name, before and after): moves each upstream's exchange totals and
@@ -593,6 +627,26 @@ mod tests {
 
     fn exchanges(x: &Exported, id: usize) -> u64 {
         x.upstreams.get(id).map_or(0, |u| u.latency.count())
+    }
+
+    /// REQ: OBS-005 (issue #108) — `relist` moves each list's blocks to its name's new ID: a disabled
+    /// list takes its own along, the blocks no list decided stay.
+    #[test]
+    fn obs_005_relist_moves_blocks_by_name() {
+        let mut x = Exported::default();
+        x.blocked.extend([
+            ((0, 0), 100),
+            ((0, 1), 40),
+            ((1, 1), 2),
+            ((0, LIST_QUICK), 7),
+        ]);
+        x.relist(&["ads", "malware"], &["malware", "new"]);
+        let mut left: Vec<_> = x.blocked.iter().map(|(k, n)| (*k, *n)).collect();
+        left.sort_unstable();
+        assert_eq!(left, [((0, 0), 40), ((0, LIST_QUICK), 7), ((1, 0), 2)]);
+        x.relist(&["malware", "new"], &["ads", "malware", "new"]);
+        assert_eq!(x.blocked.get(&(0, 1)), Some(&40));
+        assert_eq!(x.blocked.get(&(0, 0)), None, "it starts again at zero");
     }
 
     /// REQ: OBS-005 (issue #108) — `reupstream` moves each row to its name's new ID: the same

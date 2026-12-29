@@ -4,7 +4,7 @@
 # one of an engine's domains is answered as a CNAME to its `target` (the engine's own
 # safe-search service) plus the target's addresses, so the engine itself enforces safe
 # results. `*` in a domain stands for a country domain: one or two labels of up to three
-# letters (`google.de`, `google.co.uk`). Targets are the names each engine documents for
+# letters that end in a country's two (`google.de`, `google.co.uk`), or `com` or `cat`. Targets are the names each engine documents for
 # network-level safe search.
 
 [[engine]]

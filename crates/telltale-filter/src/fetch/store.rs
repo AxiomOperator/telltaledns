@@ -136,9 +136,27 @@ impl Store {
     /// other lists compile meanwhile. Returns whether it did.
     pub fn set_aside_unreadable(&self, name: &str) -> bool {
         let src = self.src_path(name);
-        src.is_file()
-            && self.read_source(name).is_err()
-            && fs::rename(&src, self.dir.join(format!("{name}{BROKEN}"))).is_ok()
+        let broken = self.dir.join(format!("{name}{BROKEN}"));
+        let aside =
+            src.is_file() && self.read_source(name).is_err() && fs::rename(&src, &broken).is_ok();
+        if aside {
+            // Its time says since when the list has no usable copy (`Store::damaged_since`).
+            let _ = fs::File::options()
+                .append(true)
+                .open(&broken)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
+        aside
+    }
+
+    /// REQ: FLT-004 — since when `name` has only a damaged copy, set aside, and no new one yet.
+    pub fn damaged_since(&self, name: &str) -> Option<std::time::SystemTime> {
+        if self.src_path(name).is_file() {
+            return None;
+        }
+        fs::metadata(self.dir.join(format!("{name}{BROKEN}")))
+            .and_then(|m| m.modified())
+            .ok()
     }
 
     /// Deletes stored files for lists no longer configured. Returns the names removed.

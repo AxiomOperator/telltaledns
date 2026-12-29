@@ -2047,14 +2047,24 @@ fn render_upstream_quality(
         "counter",
         "Answers from each upstream carrying an Extended DNS Error code (RFC 8914; 15 Blocked, 16 Censored, 17 Filtered: the upstream filters).",
     );
+    // One sample per label set: what is counted under IDs no upstream has is summed as `unknown`.
+    let mut ede: std::collections::BTreeMap<(&str, u16), u64> = std::collections::BTreeMap::new();
     for ((id, code), n) in q.ede_counts() {
+        *ede.entry((name(id), code)).or_insert(0) += n;
+    }
+    for ((upstream, code), n) in ede {
         w.sample(
             "telltale_upstream_ede_total",
-            &[("upstream", name(id)), ("code", code.to_string().as_str())],
+            &[("upstream", upstream), ("code", code.to_string().as_str())],
             n,
         );
     }
-    let checks = q.check_counts();
+    let mut checks: std::collections::BTreeMap<&str, [u64; 5]> = std::collections::BTreeMap::new();
+    for (id, counts) in q.check_counts() {
+        for (n, add) in checks.entry(name(id)).or_default().iter_mut().zip(counts) {
+            *n += add;
+        }
+    }
     if checks.is_empty() {
         return;
     }
@@ -2063,11 +2073,11 @@ fn render_upstream_quality(
         "counter",
         "Second opinions ([upstream_check]) on each upstream's answers, by how they compared.",
     );
-    for (id, counts) in checks {
+    for (upstream, counts) in checks {
         for (a, n) in crate::upstream_checks::Agreement::ALL.iter().zip(counts) {
             w.sample(
                 "telltale_upstream_check_total",
-                &[("upstream", name(id)), ("result", a.label())],
+                &[("upstream", upstream), ("result", a.label())],
                 n,
             );
         }

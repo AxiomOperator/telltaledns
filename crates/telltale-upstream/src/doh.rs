@@ -98,12 +98,24 @@ async fn silence(ping: Option<h2::PingPong>, live: &Live) {
             // The connection is ending by itself.
             Ok(Err(_)) => return std::future::pending().await,
             Err(_) if *live.waiting.lock() == Some(since) => return,
-            // Answers, but none to the PING yet: no other can be sent before it.
-            Err(_) => {
-                if std::future::poll_fn(|cx| ping.poll_pong(cx)).await.is_err() {
-                    return std::future::pending().await;
+            // Answers, but none to the PING yet: no other can be sent before it. The connection may
+            // still go silent meanwhile, so the wait goes on only while something is heard.
+            Err(_) => loop {
+                let waited = live.waiting.lock().map_or(Duration::ZERO, |s| s.elapsed());
+                let left = STALE.saturating_sub(waited);
+                if left.is_zero() {
+                    return;
                 }
-            }
+                let answer = std::future::poll_fn(|cx| ping.poll_pong(cx));
+                match tokio::time::timeout(left, answer).await {
+                    Ok(Ok(_)) => {
+                        live.heard();
+                        break;
+                    }
+                    Ok(Err(_)) => return std::future::pending().await,
+                    Err(_) => {}
+                }
+            },
         }
     }
 }
@@ -306,5 +318,39 @@ mod tests {
             printed.contains("https://dns.example/dns-query?token=(hidden)&k=(hidden)"),
             "{printed}"
         );
+    }
+
+    /// REQ: UPS-001, UPS-008 (ADR-331) — a connection that answered something while the PING was out, and
+    /// then goes silent, is given up too.
+    #[tokio::test]
+    async fn ups_008_silence_after_a_late_answer_is_noticed() {
+        use super::{Duration, Live, PING_AFTER, STALE, silence};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        // A server that says hello (an empty SETTINGS frame) and answers no PING.
+        tokio::spawn(async move {
+            theirs
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            while theirs.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        });
+        let (_send, mut conn) = h2::client::handshake(ours).await.unwrap();
+        let ping = conn.ping_pong();
+        tokio::spawn(conn);
+        let live = Arc::new(Live::default());
+        live.asked();
+        let l = Arc::clone(&live);
+        tokio::spawn(async move {
+            // The first query is answered while the PING is out; the next one isn't.
+            tokio::time::sleep(PING_AFTER + Duration::from_millis(500)).await;
+            l.heard();
+            l.asked();
+        });
+        let limit = PING_AFTER + STALE + Duration::from_secs(4);
+        tokio::time::timeout(limit, silence(ping, &live))
+            .await
+            .expect("given up");
     }
 }

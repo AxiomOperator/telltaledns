@@ -274,9 +274,33 @@ const MAX_REGEX_LOGGED: usize = 20;
 const KEEP_SNAPSHOTS: usize = 3;
 /// Changes arriving together (several lists updated in one refresh) compile once.
 const DEBOUNCE: Duration = Duration::from_secs(2);
-/// How long a compile waits for a new copy of a stored list that could not be read, before it goes on
-/// without that list.
+/// How often it is looked whether a new copy of a stored list that could not be read has come.
 const REFETCH: Duration = Duration::from_secs(60);
+/// How long the snapshot in use, which still has the rules of such a list, is kept for it before the
+/// other lists are compiled without it.
+const HOLD: Duration = Duration::from_hours(24);
+
+/// REQ: FLT-004 — the lists whose stored copy was damaged and hasn't been downloaded again, and whose
+/// rules the snapshot in use still has: compiling without them would unblock what they block. Not
+/// past [`HOLD`] (a source that is gone must not stop the other lists for good), nor when the clock
+/// says the copy was set aside in the future.
+fn held_lists(store: &Store, specs: &[CompileSpec], serving: Option<&Manifest>) -> Vec<String> {
+    let Some(serving) = serving else {
+        return Vec::new();
+    };
+    specs
+        .iter()
+        .map(|s| &s.name)
+        .filter(|n| serving.lists.iter().any(|l| l.name == **n))
+        .filter(|n| {
+            store
+                .damaged_since(n)
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|since| since < HOLD)
+        })
+        .cloned()
+        .collect()
+}
 
 impl CompileSettings {
     fn from_config(cfg: &Config) -> Self {
@@ -745,9 +769,31 @@ async fn compile_loop(
 ) {
     let store = shared.fetcher.store().clone();
     serve_newest(&settings, &publisher, &shared);
+    let mut told: Vec<String> = Vec::new();
     loop {
         let current = Arc::clone(&specs.borrow_and_update());
         changed.borrow_and_update();
+        let held = {
+            let serving = shared
+                .compiled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            held_lists(&store, &current, serving.as_ref().map(|c| &c.manifest))
+        };
+        if !held.is_empty() {
+            if told != held {
+                warn!(lists = ?held, "keeping the filter in use, which has the rules of these lists, until they are downloaded again (for a day at most); other list changes wait for it");
+                told = held;
+            }
+            tokio::select! {
+                r = changed.changed() => if r.is_err() { return },
+                r = specs.changed() => if r.is_err() { return },
+                () = tokio::time::sleep(REFETCH) => {}
+            }
+            tokio::time::sleep(DEBOUNCE).await;
+            continue;
+        }
+        told.clear();
         let (store2, mut settings2) = (store.clone(), settings.clone());
         // REQ: FLT-004 — a snapshot is (being) served: compile gently, off the query cores.
         if publisher.generation.load(Ordering::SeqCst) > 0 {
@@ -811,8 +857,7 @@ async fn compile_loop(
                 error!("list compile failed; keeping the previous snapshot: {e}");
             }
         }
-        // The previous snapshot still has the damaged lists: wait for new copies of them before
-        // compiling without them.
+        // The next pass waits for new copies of the damaged lists while the snapshot in use has them.
         let without = !broken.is_empty();
         if without {
             error!(lists = ?broken, "the stored copy of these lists can't be read: downloading them again");
@@ -1194,6 +1239,52 @@ mod tests {
         assert!(wait(&p, 2).await, "both lists: {:?}", lists_in(&p));
         lists.stop();
         assert!(tmp.path().join("lists/ads.src.zst.broken").is_file());
+    }
+
+    /// REQ: FLT-004 — while the snapshot in use has the rules of a list whose stored copy was damaged, no
+    /// other is compiled without them: for a day, until a new copy comes, or until the list goes.
+    #[test]
+    fn flt_004_a_damaged_list_keeps_its_rules_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let cfg = |name: &str| {
+            let toml = format!("[[list]]\nname = {name:?}\nrules = [\"||ads.example.com^\"]\n");
+            let loaded = telltale_config::Loader::new().toml_str("t", toml).load();
+            compile_specs(&loaded.unwrap().config)
+        };
+        let text = b"||ads.example.com^\n";
+        let snapshot = tmp.path().join("1");
+        compile(
+            vec![ListInput {
+                name: "ads".into(),
+                options: ListOptions::default(),
+                data: ListData::Bytes(text.to_vec()),
+                source_hash: telltale_filter::fetch::content_hash(text),
+                size: text.len() as u64,
+            }],
+            &snapshot,
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        let serving = read_manifest(&snapshot).unwrap();
+        let held = |list: &str, serving| held_lists(&store, &cfg(list), serving);
+
+        store.save_source("ads", text).unwrap();
+        assert!(held("ads", Some(&serving)).is_empty(), "it reads");
+        std::fs::write(tmp.path().join("lists/ads.src.zst"), b"torn").unwrap();
+        assert!(store.set_aside_unreadable("ads"));
+        assert_eq!(held("ads", Some(&serving)), ["ads"]);
+        assert!(held("ads", None).is_empty(), "nothing in use");
+        assert!(held("other", Some(&serving)).is_empty(), "no longer a list");
+
+        let broken = tmp.path().join("lists/ads.src.zst.broken");
+        let f = std::fs::File::options().append(true).open(&broken).unwrap();
+        f.set_modified(std::time::SystemTime::now() - HOLD).unwrap();
+        assert!(held("ads", Some(&serving)).is_empty(), "a day later");
+        f.set_modified(std::time::SystemTime::now()).unwrap();
+        assert_eq!(held("ads", Some(&serving)), ["ads"]);
+        store.save_source("ads", text).unwrap();
+        assert!(held("ads", Some(&serving)).is_empty(), "downloaded again");
     }
 
     /// REQ: FLT-010, FLT-012 — a service blocked only by a schedule starts the compiler: without

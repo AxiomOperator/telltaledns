@@ -42,6 +42,14 @@ pub(crate) struct Place {
     allowed: bool,
 }
 
+/// What connections are counted by: an IPv6 device picks its own addresses in its /64.
+fn counted_as(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() & (u128::MAX << 64)).into()),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
 impl Places {
     pub(crate) fn new(max: usize, allowed: Allowed) -> Arc<Self> {
         let max = max.max(1);
@@ -56,6 +64,7 @@ impl Places {
     /// A place for a connection from `ip`, or `None` when it is to be closed.
     pub(crate) fn enter(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
         let allowed = (self.allowed)(ip);
+        let ip = counted_as(ip);
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if allowed {
             let mine = held.by_address.get(&ip).copied().unwrap_or(0);
@@ -130,6 +139,21 @@ mod tests {
         others.clear();
         let held = p.held.lock().unwrap();
         assert_eq!((held.allowed, held.by_address.len()), (0, 0));
+    }
+
+    /// REQ: NFR-001, API-003 — an IPv6 device counts once, whichever of its addresses it uses.
+    #[test]
+    fn nfr_001_an_ipv6_network_counts_as_one_address() {
+        let p = Places::new(16, Arc::new(|_| true));
+        let mut n = 0u32;
+        let held: Vec<Place> = std::iter::from_fn(|| {
+            n += 1;
+            p.enter(format!("2001:db8:0:1::{n:x}").parse().unwrap())
+        })
+        .collect();
+        assert_eq!(held.len(), 14);
+        assert!(p.enter("2001:db8:0:2::1".parse().unwrap()).is_some());
+        assert!(p.enter("::ffff:192.0.2.1".parse().unwrap()).is_some());
     }
 
     /// REQ: OPS-009, NFR-001 — addresses that aren't allowed take none of the listener's places.

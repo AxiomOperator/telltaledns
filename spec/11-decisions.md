@@ -7553,3 +7553,32 @@ REQ: OPS-004, NFR-005.
 **Consequences:** the fallback can go once no supported release needs it. `verify.sh` checks the new assets after each release.
 
 REQ: OPS-004, NFR-005.
+
+## ADR-338 — A Gateway listener for its own namespace gives no names to other namespaces' routes (Proposed)
+
+**Context:** DNS-023, ADR-306. A route's status can say `Accepted=True` without naming a listener: controllers write that when any one of the Gateway's listeners took the route. The reader then used every listener whose hostname matched. On a shared Gateway with one listener for all namespaces and one for its own, a route of another namespace could publish a name that only the second listener serves.
+
+**Decision:** the reader reads `allowedRoutes.namespaces.from`. A listener with `Same` counts for a route of another namespace only when an accepted status entry names that listener. `All` and an absent value admit every namespace (the API server writes the default into every Gateway it stores). `Selector` isn't checked and admits.
+
+**Alternatives:**
+- *Skip listeners with a `Selector` as well:* safer, but names that work today would go away for everyone who uses one without a `sectionName`.
+- *Check the selector:* needs the labels of all namespaces, which the Gateway reader's ClusterRole doesn't grant (least privilege). The owner may prefer it.
+
+**Consequences:** a route on such a Gateway loses names it should not have had. With a `Selector`, a route can still get a name on a listener that doesn't admit it, unless its parent reference names its listener. The docs say so.
+
+REQ: DNS-023.
+
+## ADR-339 — A damaged stored list keeps the snapshot in use for up to a day (Proposed)
+
+**Context:** FLT-004. A failed compile keeps the previous snapshot, so one list whose stored copy can't be read stopped every later compile for good. Setting that copy aside and compiling without the list solves that, but when its source is down too, the new snapshot replaces one that still has the list's rules, and a primary sends it to every node: names that were blocked no longer are.
+
+**Decision:** while the snapshot in use has the rules of such a list, nothing is compiled, for at most a day after the copy was set aside, across restarts. It ends early when the list is downloaded again, or is disabled or removed. Without a snapshot that has the list, the others are compiled at once.
+
+**Alternatives:**
+- *Compile without it after a minute:* loses blocking for as long as the source is down.
+- *Wait without a limit:* one source that is gone for good freezes every list.
+- *Take the list's rules over from the old snapshot:* the snapshot's sets are merged over all lists, and taking one out is not possible today.
+
+**Consequences:** changes to other lists (not quick rules) wait up to a day in this rare state. The log says which list and why.
+
+REQ: FLT-004.

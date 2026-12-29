@@ -42,13 +42,15 @@ pub fn engines() -> &'static [Engine] {
     })
 }
 
-/// A country domain: one or two labels of up to three letters (`de`, `co.uk`, `com.au`).
+/// A country domain: one or two labels of up to three letters, the last a country's two (`de`, `co.uk`,
+/// `com.au`), or `com` or `cat` (Google's in Catalan) alone. `google.org` and `google.dev` aren't search.
 fn country_domain(s: &str) -> bool {
     let labels: Vec<&str> = s.split('.').collect();
     (1..=2).contains(&labels.len())
         && labels
             .iter()
             .all(|l| !l.is_empty() && l.len() <= 3 && l.bytes().all(|b| b.is_ascii_lowercase()))
+        && (matches!(s, "com" | "cat") || labels.last().is_some_and(|l| l.len() == 2))
 }
 
 fn matches(pattern: &str, name: &str) -> bool {
@@ -93,6 +95,12 @@ mod tests {
             Some("forcesafesearch.google.com")
         );
         assert_eq!(target("google.de", s), Some("forcesafesearch.google.com"));
+        for other in ["google.org", "google.dev", "www.google.app", "yandex.net"] {
+            assert_eq!(target(other, s), None, "{other}");
+        }
+        for search in ["google.com", "google.cat", "google.com.au", "yandex.com.tr"] {
+            assert!(target(search, s).is_some(), "{search}");
+        }
         assert_eq!(
             target("google.evil.example", s),
             None,

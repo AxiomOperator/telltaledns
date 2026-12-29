@@ -366,6 +366,15 @@ struct Target {
     /// first), and how many exchanges in a row have failed there.
     turn: AtomicUsize,
     failures: AtomicU32,
+    /// The address chosen for a `turn` past the first and the addresses it was chosen from.
+    chosen: parking_lot::Mutex<Option<Chosen>>,
+}
+
+#[derive(Debug)]
+struct Chosen {
+    turn: usize,
+    from: Vec<SocketAddr>,
+    addr: SocketAddr,
 }
 
 /// REQ: UPS-009 (ADR-331) — failures in a row before a hostname's next address is used (UDP, DoQ
@@ -401,17 +410,30 @@ impl Target {
         }
         let addrs = self.addrs().await?;
         let turn = self.turn.load(Ordering::Relaxed);
-        let mut from_here = addrs.iter().cycle().skip(turn % addrs.len().max(1));
-        let first = from_here.next().copied();
-        if turn == 0 || first.is_some_and(has_route) {
-            return first.ok_or(ExchangeError::Unresolved);
+        if turn == 0 || addrs.len() < 2 {
+            return addrs.first().copied().ok_or(ExchangeError::Unresolved);
         }
-        from_here
-            .take(addrs.len().saturating_sub(1))
-            .copied()
+        // The check for a route makes system calls: once for each turn and lookup result, not for
+        // every query.
+        let mut chosen = self.chosen.lock();
+        if let Some(c) = chosen.as_ref()
+            && c.turn == turn
+            && c.from == addrs
+        {
+            return Ok(c.addr);
+        }
+        let from_here = || addrs.iter().cycle().skip(turn % addrs.len()).copied();
+        let addr = from_here()
+            .take(addrs.len())
             .find(|a| has_route(*a))
-            .or(first)
-            .ok_or(ExchangeError::Unresolved)
+            .or_else(|| from_here().next())
+            .ok_or(ExchangeError::Unresolved)?;
+        *chosen = Some(Chosen {
+            turn,
+            from: addrs,
+            addr,
+        });
+        Ok(addr)
     }
 
     /// Notes how an exchange went that began at `turn`. One that began before the address was
@@ -672,6 +694,7 @@ impl Upstream {
             port: endpoint.port,
             bootstrap: opts.bootstrap.clone(),
             turn: AtomicUsize::new(0),
+            chosen: parking_lot::Mutex::default(),
             failures: AtomicU32::new(0),
         });
         // TLS name to verify: tls_server_name, else the URL host (DNS name or IP literal).

@@ -276,6 +276,56 @@ impl Quality {
         }
     }
 
+    /// REQ: OBS-019 (issue #108) — for a reload that builds a new router (`old` and `new`: each upstream's
+    /// ID and name, before and after): the counts and the history follow the upstream's name to the ID it
+    /// has now, and those of one that is gone end with it. A verdict counted at that very moment may be
+    /// lost; nothing waits for a lock on the query path.
+    pub(crate) fn reupstream(&self, old: &[(u16, &str)], new: &[(u16, &str)]) {
+        if old == new {
+            return;
+        }
+        let to: BTreeMap<u16, u16> = old
+            .iter()
+            .filter_map(|(id, name)| {
+                let now = new.iter().find(|(_, n)| n == name)?;
+                Some((*id, now.0))
+            })
+            .collect();
+        let rows: Vec<(u16, [u64; 4])> = to
+            .iter()
+            .map(|(from, to)| (*to, self.dnssec_counts(*from)))
+            .collect();
+        for row in &self.dnssec {
+            for n in row {
+                n.store(0, Ordering::Relaxed);
+            }
+        }
+        for (id, counts) in rows {
+            if let Some(row) = self.dnssec.get(usize::from(id)) {
+                for (n, add) in row.iter().zip(counts) {
+                    n.fetch_add(add, Ordering::Relaxed);
+                }
+            }
+        }
+        let mut ede = lock(&self.ede);
+        *ede = std::mem::take(&mut *ede)
+            .into_iter()
+            .filter_map(|((id, code), n)| Some(((*to.get(&id)?, code), n)))
+            .collect();
+        drop(ede);
+        let mut checks = lock(&self.checks);
+        *checks = std::mem::take(&mut *checks)
+            .into_iter()
+            .filter_map(|(id, n)| Some((*to.get(&id)?, n)))
+            .collect();
+        drop(checks);
+        lock(&self.recent).retain_mut(|d| {
+            let id = to.get(&d.upstream).copied();
+            d.upstream = id.unwrap_or(d.upstream);
+            id.is_some()
+        });
+    }
+
     /// For `/metrics`: (upstream ID, counts by [`Agreement`]).
     pub(crate) fn check_counts(&self) -> Vec<(u16, [u64; 5])> {
         lock(&self.checks).iter().map(|(u, c)| (*u, *c)).collect()
@@ -519,6 +569,41 @@ mod tests {
 
     const A: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     const B: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+
+    // REQ: OBS-019 (issue #108) — a reload that renumbers the upstreams: each keeps its own counts and
+    // history, and one that is gone hands them to nobody.
+    #[test]
+    fn obs_019_counts_follow_the_upstreams_name() {
+        use telltale_upstream::dnssec::Verdict;
+        let q = Quality::default();
+        q.note_dnssec(1, Verdict::Bogus);
+        q.note_dnssec(2, Verdict::Secure);
+        let blocked = answer(rcode::NXDOMAIN, &[], Some(15));
+        q.note_answer(1, &blocked);
+        q.note_answer(2, &blocked);
+        q.note_answer(2, &blocked);
+        for upstream in [1, 2] {
+            let d = Disagreement {
+                at_us: 0,
+                name: "a.example".into(),
+                qtype: rtype::A,
+                result: Agreement::Filtered,
+                upstream,
+                answer: String::new(),
+                reference: "r".into(),
+                reference_answer: String::new(),
+            };
+            q.note_check(upstream, Agreement::Filtered, 10, Some(d));
+        }
+        q.reupstream(&[(1, "a"), (2, "b")], &[(1, "b"), (2, "new")]);
+        assert_eq!(q.dnssec_counts(1), [1, 0, 0, 0]);
+        assert_eq!(q.dnssec_counts(2), [0; 4]);
+        assert_eq!(q.ede_counts(), [((1, 15), 2)]);
+        assert_eq!(q.check_counts().len(), 1);
+        assert_eq!(q.check_counts()[0].0, 1);
+        let left: Vec<u16> = lock(&q.recent).iter().map(|d| d.upstream).collect();
+        assert_eq!(left, [1]);
+    }
 
     // REQ: OBS-019 — the comparison: same, CDN-style different addresses, filtered (no
     // addresses or a sinkhole on one side), different response codes.

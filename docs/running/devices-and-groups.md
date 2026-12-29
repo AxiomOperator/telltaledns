@@ -506,7 +506,8 @@ networks = ["192.168.20.0/24"]
 safe_search = true
 youtube_restrict = "strict"                 # or "moderate", or "off" to leave YouTube alone
 ```
-- Google (every country domain), Bing, DuckDuckGo, Yandex, and Pixabay answer as a CNAME to their own safe-search service (`forcesafesearch.google.com`, `strict.bing.com`, ...), with that service's addresses, so the engine enforces it. YouTube gets Restricted Mode (`restrict.youtube.com`, or `restrictmoderate.youtube.com`).
+- Google (`google.com` and every country domain), Bing, DuckDuckGo, Yandex, and Pixabay answer as a CNAME to their own safe-search service (`forcesafesearch.google.com`, `strict.bing.com`, ...), with that service's addresses, so the engine enforces it. YouTube gets Restricted Mode (`restrict.youtube.com`, or `restrictmoderate.youtube.com`).
+- Only address lookups change. Mail and other records of those domains (MX, TXT) are answered as usual.
 - HTTPS records for those names get no data, so browsers use the safe-search addresses rather than hints for the normal ones.
 - It applies to the group's devices only; the table is part of the binary (`presets/safesearch.toml`).
 - Browsers using their own encrypted DNS bypass it (as they bypass all filtering): TelltaleDNS answers `use-application-dns.net` with NXDOMAIN so Firefox turns its own DoH off.
