@@ -142,18 +142,25 @@ jobs:
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/wait-for-ci.sh "$GITHUB_SHA"
+        run: |
+          sh .github/scripts/wait-for-ci.sh "$GITHUB_SHA"
+          # CI took longer than a newer commit's, or was run again: `edge` must not go back to this one.
+          latest=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$latest" = "$GITHUB_SHA" ]; then echo "EDGE_TAG=yes" >> "$GITHUB_ENV"
+          else echo "::notice title=edge tag not moved::main moved on to ${latest::7}; its run moves it"; fi
 
       - name: Push edge
         # Pushed to main, or started on main by the release workflow (T9.26).
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          tags=(-t "$IMAGE:sha-${GITHUB_SHA::7}")
+          if [ "${EDGE_TAG:-}" = yes ]; then tags+=(-t "$IMAGE:edge"); fi
           docker buildx build $BUILD_ARGS --platform "$PLATFORMS" \
             --build-arg VERSION=edge --build-arg REVISION="$GITHUB_SHA" \
             --cache-from type=gha --metadata-file "$RUNNER_TEMP/edge.json" \
-            -t "$IMAGE:edge" -t "$IMAGE:sha-${GITHUB_SHA::7}" --push .
-          python3 deploy/image/size.py --remote "$IMAGE:edge"
+            "${tags[@]}" --push .
+          python3 deploy/image/size.py --remote "$IMAGE:sha-${GITHUB_SHA::7}"
           sh .github/scripts/cosign-sign.sh "$IMAGE" "$RUNNER_TEMP/edge.json"
 
       - name: Push release tags

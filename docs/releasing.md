@@ -26,7 +26,7 @@ does, what to check, and what to do when a step fails. Decision record: ADR-097.
 - **Edge is published only after CI passed** on the same commit (`.github/scripts/wait-for-ci.sh`,
   up to 100 minutes): nodes on the edge channel install it by themselves. When CI fails or never
   ran, the image workflow fails and `edge` stays at the commit before; re-run CI, then the image
-  workflow (ADR-336).
+  workflow (ADR-336). A run whose commit is no longer the newest on `main` leaves `:edge` alone.
 - `:sha-<7 chars>` images are immutable. Pin one (with chart `X.Y.Z-edge.N`) to deploy a
   specific edge build through GitOps.
 - What users are told about compatibility and going back is on [Stability and

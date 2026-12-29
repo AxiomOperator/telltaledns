@@ -284,6 +284,7 @@ msg_en() {
     say_cluster_on) printf 'Updates from the cluster are on (telltale-update.path, %s channel); the health check after each update asks %s, which answers now' "$2" "$3" ;;
     say_port_busy) printf '%s' 'Port 53 was still held when the service started (see above): that is the likely reason.' ;;
     say_cluster_off) printf "Updates from the cluster stay off: %s didn't answer 200, and the update service's health check would roll every update back. Check [api] listen, and that [access] allowed_networks lets this host in." "$2" ;;
+    say_stopped_again) printf '%s' "TelltaleDNS is stopped and won't start by itself: the system's own resolver has port 53 again. Run this installer again once the cause is fixed." ;;
     err_not_ready) printf '%s' "the service didn't become ready (journalctl -u telltale)" ;;
     footer_web) printf '  Web UI:      http://%s:8053/' "$2" ;;
     footer_first) printf '  First admin: %s' "$2" ;;
@@ -472,6 +473,7 @@ msg_zh_hans() {
     say_cluster_on) printf '集群更新已开启（telltale-update.path，%s 通道）；每次更新后的健康检查会访问 %s，该地址现在有应答' "$2" "$3" ;;
     say_port_busy) printf '%s' '服务启动时 53 端口仍被占用（见上）：这很可能就是原因。' ;;
     say_cluster_off) printf '集群更新保持关闭：%s 未返回 200，更新服务的健康检查会把每次更新回滚。请检查 [api] listen，以及 [access] allowed_networks 是否允许此主机访问。' "$2" ;;
+    say_stopped_again) printf '%s' 'TelltaleDNS 已停止，并且不会自动启动：53 端口已交还给系统自带的解析器。解决问题后，请重新运行本安装程序。' ;;
     err_not_ready) printf '%s' '服务未能就绪（journalctl -u telltale）' ;;
     footer_web) printf '  Web 界面：    http://%s:8053/' "$2" ;;
     footer_first) printf '  第一个管理员：%s' "$2" ;;
@@ -712,6 +714,12 @@ choose() { # prompt default max [allow-zero] [retired]
 # records what /etc/resolv.conf was, for --uninstall.
 RESOLVED_DROPIN=/etc/systemd/resolved.conf.d/telltale.conf
 RESOLV_BACKUP=/etc/resolv.conf.telltale-backup
+
+# Whether the service is up, or systemd is still starting it.
+service_up() {
+  case "$(systemctl show -p ActiveState --value telltale 2>/dev/null)" in active|activating|reloading) return 0 ;; esac
+  return 1
+}
 
 # REQ: OPS-004 (T9.21) — puts systemd-resolved back as it was before the install: its stub
 # listener on, and /etc/resolv.conf pointing where it did (the recorded link, the backed-up
@@ -1520,8 +1528,13 @@ if [ "$START" = yes ]; then
   # five starts per ten seconds, and the first instance killed before it handled SIGTERM.)
   systemctl enable telltale >/dev/null 2>&1 || true
   systemctl restart telltale || true   # the check below says what is wrong
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  # Longer when this machine's lookups were just pointed at it and it is still starting (a slow disk).
+  _tries=10
+  if [ "$RESOLVER_CHANGED" = yes ]; then _tries=60; fi
+  while [ "$_tries" -gt 0 ]; do
     node_ready && break
+    if [ "$RESOLVER_CHANGED" = yes ] && [ "$_tries" -le 50 ] && ! service_up; then break; fi
+    _tries=$((_tries - 1))
     sleep 1
   done
   if [ -f "$DROPIN" ]; then rm -f "$DROPIN"; systemctl daemon-reload; fi
@@ -1541,8 +1554,12 @@ if [ "$START" = yes ]; then
       msg say_cluster_off "${UPDATE_HEALTH_URL:-$(msg val_the_node)}" >&2
     fi
     # REQ: OPS-004 — this machine's lookups were just pointed at a service that doesn't answer: back to
-    # what they were. (If it comes up later it answers on the stub's address too.)
-    if [ "$RESOLVER_CHANGED" = yes ]; then restore_resolver; fi
+    # what they were. The two can't share port 53, so the service doesn't start behind its back.
+    if [ "$RESOLVER_CHANGED" = yes ]; then
+      systemctl disable --now telltale >/dev/null 2>&1 || true
+      restore_resolver
+      msg say_stopped_again >&2
+    fi
     die_msg err_not_ready
   fi
   ip="$(hostname -I 2>/dev/null | cut -d' ' -f1)"

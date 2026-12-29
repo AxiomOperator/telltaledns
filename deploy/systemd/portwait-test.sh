@@ -488,7 +488,7 @@ sed -n '/^# END port53-wait/,$p' "$INSTALL" > "$T/tail.raw"
 [ -s "$T/tail.raw" ] || fail "ops_004_install_call_sites: $INSTALL has no port53-wait END marker"
 sed "s#/etc/#$TREE/etc/#g; s#/run/#$TREE/run/#g" "$T/tail.raw" > "$T/tail.sh"
 # What puts the resolver back is defined earlier in the script.
-sed -n '/^restore_resolver() {/,/^}/p' "$INSTALL" | sed "s#/etc/#$TREE/etc/#g; s#/run/#$TREE/run/#g" > "$T/restore.sh"
+sed -n -e '/^service_up() {/,/^}/p' -e '/^restore_resolver() {/,/^}/p' "$INSTALL" | sed "s#/etc/#$TREE/etc/#g; s#/run/#$TREE/run/#g" > "$T/restore.sh"
 [ -s "$T/restore.sh" ] || fail "ops_004_install_call_sites: $INSTALL has no restore_resolver"
 "$SH" -n "$T/tail.sh" || fail "ops_004_install_call_sites: the rest of $INSTALL isn't valid sh"
 if grep -nE '(^|[^A-Za-z0-9_./-])/(etc|run|var|usr|opt|home|root|sys|boot|lib|bin|sbin|srv|mnt|media)/' "$T/tail.sh" >&2; then
@@ -610,6 +610,7 @@ ok ops_004_install_starts_once_even_when_port_53_stays_held
 # they went before, and no drop-in is left. A failed `restart` ends the same way.
 restored() { # name
   { [ "$RC" = 1 ] && has "the service didn't become ready" && [ ! -e "$TREE/etc/systemd/resolved.conf.d/telltale.conf" ] \
+    && has "won't start by itself" && [ "$(call_count 'systemctl disable --now telltale')" = 1 ] \
     && [ "$(readlink "$TREE/etc/resolv.conf")" = "$TREE/run/systemd/resolve/stub-resolv.conf" ] \
     && [ "$(call_count 'systemctl restart systemd-resolved')" = 2 ]; } \
     || fail "ops_004_a_failed_install_restores_the_resolver: $1: rc=$RC: $OUT $(cat "$FAKE/calls")"

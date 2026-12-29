@@ -96,10 +96,12 @@ bench-proto:
 udp-scaling:
 	cargo run --release -p telltale-net --example udp_scaling -- 20 3
 
-# REQ: NFR-004 — fuzz every target for FUZZ_SECS seconds (needs nightly + cargo-fuzz).
+# REQ: NFR-004 — fuzz every target for FUZZ_SECS seconds (needs cargo-fuzz and the nightly named here,
+# the one `.github/workflows/fuzz.yml` uses: the one of 2026-12-28 doesn't compile asn1-rs 0.7.2).
 FUZZ_SECS ?= 600
+FUZZ_TOOLCHAIN ?= nightly-2026-12-20
 fuzz:
 	cd fuzz && for t in $$(sed -n 's/^path = "fuzz_targets\/\(.*\)\.rs"/\1/p' Cargo.toml); do \
 		if [ -d "seeds/$$t" ]; then mkdir -p "corpus/$$t" && cp "seeds/$$t"/* "corpus/$$t/"; fi; \
-		cargo +nightly fuzz run $$t -- -max_total_time=$(FUZZ_SECS) -max_len=1500 || exit 1; \
+		cargo +$(FUZZ_TOOLCHAIN) fuzz run $$t -- -max_total_time=$(FUZZ_SECS) -max_len=1500 || exit 1; \
 	done
