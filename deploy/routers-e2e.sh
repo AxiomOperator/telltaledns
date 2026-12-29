@@ -318,7 +318,7 @@ echo "MikroTik: a refused password is logged without the password"
 
 ok=
 for _ in $(seq 20); do
-  curl -sf "http://127.0.0.1:27992/metrics" | grep -Eq '^telltale_router_macs\{source="router"\} [1-9]' && { ok=1; break; }
+  grep -Eq '^telltale_router_macs\{source="router"\} [1-9]' <<< "$(curl -sf "http://127.0.0.1:27992/metrics")" && { ok=1; break; }
   sleep 0.5
 done
 [ -n "$ok" ] || fail "/metrics has no telltale_router_macs{source=\"router\"} of at least 1"
