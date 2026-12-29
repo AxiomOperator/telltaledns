@@ -171,7 +171,7 @@ The header lists what has no equivalent, by setting name (values, such as passwo
 - privacy level, web-server, and other Pi-hole-only settings. From v6, only settings marked as changed from their defaults are listed;
 - the `IP` blocking modes, entries switched off, and domain entries our regex engine can't run (backreferences and lookaround).
 
-Query history, the admin password, and API tokens aren't imported. The output is a complete starting configuration: on a fresh install, use it as is next to your node settings (`telltale run -c telltale.toml -c pihole.toml`). Into an existing one, merge by hand: both define the `default` upstream group and group. Upstreams on the Pi-hole machine itself (`127.0.0.1#5335`, usually unbound) are flagged: keep that resolver running next to TelltaleDNS (a built-in recursive resolver is on the post-1.0 list). CI imports real exports from the official Pi-hole v6 and v5 images and checks the answers (`deploy/pihole-import-e2e.sh`).
+Query history, the admin password, and API tokens aren't imported. The output is a complete starting configuration: on a fresh install, use it as is next to your node settings (`telltale run -c telltale.toml -c pihole.toml`). Into an existing one, merge by hand: both define the `default` upstream group and group. Upstreams on the Pi-hole machine itself (`127.0.0.1#5335`, usually unbound) are flagged: keep that resolver running next to TelltaleDNS, or use its own [recursive resolver](encrypted-dns-and-upstreams.md#recursive-resolution-no-forwarder) (`url = "recursive://"`) instead. CI imports real exports from the official Pi-hole v6 and v5 images and checks the answers (`deploy/pihole-import-e2e.sh`).
 
 ## Moving from Technitium
 `telltale import technitium http://192.168.1.2:5380 -o technitium.toml` reads a running Technitium DNS Server through its API and writes TelltaleDNS configuration. In Technitium, create an API token (Administration → Sessions → Create Token). Pass it in `TECHNITIUM_TOKEN`, or in a file with `--token-file`; it's never a command-line argument, so it doesn't show up in `ps`. The output is checked to load before it's written, and the token never appears in it.
@@ -523,7 +523,7 @@ The template prints the process ID only when there is one. For a container that 
 
 For planned downtime longer than a restart, [put the node in maintenance](safe-changes.md#taking-a-node-down-for-maintenance) first: balancers move away early, and no alert fires while it's off.
 
-In Kubernetes, pair this with a short `preStop` sleep so endpoints are removed before the drain begins (the Helm chart will set this).
+In Kubernetes, the Helm chart sets the delay from `drainDelaySeconds` (5 by default), so endpoints are removed before the pod stops answering. No `preStop` hook is needed.
 
 ## Logging
 Logs go to stderr. Set the level with `TELLTALE_LOG` (`error`, `warn`, `info` (default), `debug`, `trace`).

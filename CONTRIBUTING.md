@@ -73,7 +73,7 @@ cargo deny check                  # needs cargo-deny
 npm ci
 npm run check                     # svelte-check; warnings fail
 npm run check:help                # every "?" in the UI has a help topic
-npm run build                     # fails over the 400 KiB gzipped budget
+npm run build                     # fails over the 440 KiB gzipped budget
 npm run test:e2e                  # the Playwright suite against the real binary (see ui/README.md)
 
 # The site and the requirement trace, from the repository root

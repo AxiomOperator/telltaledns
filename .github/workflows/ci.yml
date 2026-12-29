@@ -114,7 +114,7 @@ jobs:
       - run: python3 spec/trace.py --check
 
   # REQ: API-005 — T3.9 AC: the UI type-checks, its API types match docs/api/openapi.json,
-  # the bundle stays within 400 KiB gzipped, and the Playwright suite passes against the
+  # the bundle stays within its budget (440 KiB gzipped, ADR-326), and the Playwright suite passes against the
   # real binary.
   ui:
     runs-on: ubuntu-latest

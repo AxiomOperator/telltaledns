@@ -149,14 +149,15 @@ dig @192.168.1.2 doubleclick.net      # 0.0.0.0 or NXDOMAIN: the blocklist works
       <p class="muted">Updating: <code>docker compose pull &amp;&amp; docker compose up -d</code>. Editing the config: change <code>telltale.toml</code>, then <code>sudo kill -HUP "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' $(docker compose ps -q telltale))"</code> applies it without dropping a query. On an SD card, the starter config keeps the query log for 7 days; a USB SSD is better for longer history.</p>
 
       <h4>docker run</h4>
-<pre><code>docker run -d --name telltale --read-only --cap-drop ALL \
+<pre><code>docker run -d --name telltale --restart unless-stopped \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 53:53/udp -p 53:53/tcp -p 8053:8053 -p 9153:9153 \
   -v "$PWD/telltale.toml:/etc/telltale/telltale.toml:ro" \
   -v telltale-data:/var/lib/telltale \
   ghcr.io/paimonsoror/telltale:latest
 docker exec telltale telltale auth setup-token</code></pre>
       <p class="muted">The web UI and API use plain HTTP by default. Before using them beyond a network you trust, <a href="guide-users.html#https">turn on HTTPS</a>.</p>
-      <p class="muted">amd64, arm64, and arm/v7; about 16 MiB compressed (under the 16.75 MiB limit), web UI included; runs as a non-root user. Published ports can hide each device's own address behind Docker's (the UI warns if they do): on a home network, <code>--network host</code> (or the Compose bundle above) makes sure each device shows up as itself. A starter config is in <a href="#configure">step 2</a>.</p>
+      <p class="muted">amd64, arm64, and arm/v7; about 16 MiB compressed (under the 16.75 MiB limit), web UI included; runs as a non-root user. Published ports can hide each device's own address behind Docker's (the UI warns if they do): on a home network, <code>--network host</code> (or the Compose bundle above) makes sure each device shows up as itself. With it, the host must first let unprivileged programs bind port 53: <code>echo 'net.ipv4.ip_unprivileged_port_start=53' | sudo tee /etc/sysctl.d/50-telltale.conf &amp;&amp; sudo sysctl --system</code>. A starter config is in <a href="#configure">step 2</a>.</p>
       <p class="muted"><strong>Unraid:</strong> a Docker template with its own LAN address (<code>br0</code>), appdata folders for the config, data, and secrets, and the same locked-down settings is in <a href="https://github.com/paimonsoror/telltaledns/tree/main/deploy/unraid"><code>deploy/unraid</code></a>, with install steps.</p>
     </div>
 
@@ -205,10 +206,11 @@ kubectl -n telltale exec telltale-0 -- /usr/local/bin/telltale auth setup-token 
     <div class="panel" id="source"><h3>From source</h3>
 <pre><code>git clone https://github.com/paimonsoror/telltaledns
 cd telltaledns
+(cd ui &amp;&amp; npm ci &amp;&amp; npm run build)   # the web UI, built into the program
 cargo build --release
 sudo ./target/release/telltale run -c telltale.toml   # a config from step 2
 dig @127.0.0.1 example.com</code></pre>
-      <p class="muted">Needs a recent Rust toolchain (the repository pins it). The first start creates a one-time setup token; <code>telltale auth setup-token</code> prints it. Open the web UI on port 8053 and use it to create your admin.</p>
+      <p class="muted">Needs a recent Rust toolchain (the repository pins it) and Node.js. Without the UI step the program answers DNS and the API, and port 8053 shows a page that says the web UI was left out. The first start creates a one-time setup token; <code>telltale auth setup-token</code> prints it. Open the web UI on port 8053 and use it to create your admin.</p>
       <p class="muted">The web UI and API use plain HTTP by default. Before using them beyond a network you trust, <a href="guide-users.html#https">turn on HTTPS</a>.</p>
     </div>
   </div>
