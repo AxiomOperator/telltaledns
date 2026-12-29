@@ -23,7 +23,7 @@
 | AdBlock exact | `|ads.example.com^` | exact |
 | modifiers | `$important`, `$badfilter`, `$client=…`, `$dnstype=AAAA\|A`, `$denyallow=a.com\|b.com`, `$dnsrewrite=…` (T9.20: address, CNAME, rcode; wins over blocking; `@@…$dnsrewrite` exceptions) | modifier-rule table (§3.3) |
 | Pi-hole regex | `(^\|\.)doubleclick\.net$;querytype=A` / `;invert` | regex set with metadata |
-| AdBlock regex | `/^ad[0-9]+\./` | regex set |
+| AdBlock regex | `/^ad[0-9]+\./`; `$important`, `$badfilter`, `$dnstype` only: with `$client`, `$denyallow` or `$dnsrewrite` it is unsupported (ADR-327) | regex set |
 | comments | `#`, `!`, `[Adblock Plus 2.0]` | ignored |
 
 Unsupported AdBlock cosmetic/URL-path rules are counted as `unsupported` in list stats (not errors).
@@ -38,7 +38,7 @@ Unsupported AdBlock cosmetic/URL-path rules are counted as `unsupported` in list
 - **Memory target:** ≤ 12 bytes per unique domain on average for typical lists (HaGeZi, OISD, StevenBlack). Measured and gated in CI (`09`). The FSTs are mmapped from the snapshot dir, so pages are shared and cold pages can be evicted on low-RAM Pis.
 
 ### 3.2 Regex
-- All regex rules compile into one `regex_automata::meta::Regex` multi-pattern set (lazy DFA; linear time; **no backtracking constructs allowed**; patterns that fail to compile are rejected and reported). The result is the set of matching pattern IDs. Each pattern ID maps to metadata: `{ list_id, kind, qtypes, invert, important }`.
+- All regex rules compile into one `regex_automata::meta::Regex` multi-pattern set (lazy DFA; linear time; **no backtracking constructs allowed**; patterns that fail to compile, or that match every name without a `.*` (ADR-327), are rejected and reported). The result is the set of matching pattern IDs. Each pattern ID maps to metadata: `{ list_id, kind, qtypes, invert, important }`.
 - Prefilter: skip regex evaluation entirely if the client's groups have no regex rules (common case).
 - `;invert` rules are kept in a separate small set and evaluated as "does NOT match".
 - Budget: ≤ 2 µs p99 for 5,000 regexes on x86 for typical qnames (benchmarked).

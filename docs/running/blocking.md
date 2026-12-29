@@ -91,6 +91,10 @@ Every common format works, and formats can be mixed in one list:
 
 Names are lowercased, internationalized names are converted to punycode, and a trailing dot is ignored. Regexes match the lowercase query name and can't use backreferences or lookaround: the regex engine runs in linear time, so a pattern can't stall a query.
 
+**Regex lines that are left out:**
+- A regex rule can carry `$important`, `$badfilter` and `$dnstype`. One with `$client`, `$denyallow` or `$dnsrewrite` is *unsupported* and skipped: use a name rule (`||example.com^$client=…`) for those.
+- A regex that matches every name by accident is *invalid*: `example.org|` ends in an empty alternative, so it would block (or, in an allowlist, allow) everything. If you do want a rule for every name, write `/.*/`.
+
 Rules that only make sense in a browser are counted as *unsupported* and skipped, not treated as errors: cosmetic rules (`##`), URL paths (`||example.com/ads.js`), wildcards inside names (`ads*.example.com`), IP rules (`||192.0.2.1^`, which filter answers rather than names), and modifiers such as `$third-party` or `$ctag`. A rule with a modifier TelltaleDNS doesn't support is skipped entirely. Applying it without the modifier would block more than the list author intended.
 
 See what a list contains and which lines were skipped:
@@ -103,7 +107,7 @@ telltale lists check -c telltale.toml --list manual --rules   # every rule in ca
 It exits non-zero if any list has invalid lines.
 
 ### Compiling
-Whenever a list's content changes, a list is added or removed, or a list's `kind`/`match` changes, TelltaleDNS compiles every enabled list into a new **filter snapshot** in `<data_dir>/snapshots/<version>/`. The three newest snapshots are kept. A restart with unchanged lists reuses the newest snapshot instead of compiling again, and a failed compile keeps the previous one.
+Whenever a list's content changes, a list is added or removed, or a list's `kind`/`match` changes, TelltaleDNS compiles every enabled list into a new **filter snapshot** in `<data_dir>/snapshots/<version>/`. The three newest snapshots are kept. A restart with unchanged lists reuses the newest snapshot instead of compiling again, unless `max_regexes` changed or an upgrade changed how lists are read. A failed compile keeps the previous one.
 
 - Compiling runs in the background at the lowest CPU priority (`SCHED_IDLE` on Linux), and never pauses or locks query handling. The new snapshot replaces the old one atomically: queries in flight finish with the old one, and the old one is freed on a background thread.
 - **A list change answers before the snapshot is written.** Once the lists are parsed and merged, the new rules start answering ("filter active (new rules from the merge; writing the snapshot)" in the log), and the snapshot's files are written after that; the finished snapshot then takes over with the same lookup index. If writing it fails (a full disk), the previous rules answer again, so a node never serves rules it has no snapshot of. Cluster replicas get the finished snapshot, as before.

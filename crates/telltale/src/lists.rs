@@ -338,9 +338,17 @@ fn gather(store: &Store, specs: &[CompileSpec]) -> Vec<(CompileSpec, String, u64
         .collect()
 }
 
-/// True if `manifest` was compiled from exactly these lists, options, and sources.
-fn up_to_date(manifest: &Manifest, inputs: &[(CompileSpec, String, u64)]) -> bool {
-    manifest.lists.len() == inputs.len()
+/// True if `manifest` was compiled from exactly these lists, options, and sources, under this
+/// limit of regex rules, and by a build that reads lists as this one does (REQ: FLT-001, FLT-003,
+/// ADR-327: without that, a corrected parser would change nothing until a list changed).
+fn up_to_date(
+    manifest: &Manifest,
+    inputs: &[(CompileSpec, String, u64)],
+    max_regexes: usize,
+) -> bool {
+    manifest.compiler == telltale_filter::snapshot::COMPILER
+        && manifest.max_regexes == Some(max_regexes as u64)
+        && manifest.lists.len() == inputs.len()
         && manifest.lists.iter().zip(inputs).all(|(m, (s, hash, _))| {
             m.name == s.name
                 && m.source_hash == *hash
@@ -371,7 +379,7 @@ fn compile_if_changed(
     let versions = snapshot_versions(&settings.snapshots);
     if !force
         && let Some((_, dir)) = versions.last()
-        && read_manifest(dir).is_some_and(|m| up_to_date(&m, &inputs))
+        && read_manifest(dir).is_some_and(|m| up_to_date(&m, &inputs, settings.max_regexes))
     {
         return Ok(None);
     }
@@ -1099,6 +1107,61 @@ mod tests {
         assert_eq!(serving().0, 3);
         publisher.revert_live();
         assert_eq!(serving(), (2, false, Lookup::Indexed));
+    }
+
+    /// REQ: FLT-001, FLT-003 (ADR-327) — with no list changed, a snapshot from a build that read
+    /// lists another way (or from before that was recorded), or one compiled under another
+    /// `max_regexes`, is compiled again, once; the newest one is otherwise left as it is.
+    #[test]
+    fn flt_003_a_snapshot_of_another_compiler_is_compiled_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let text = b"||ads.example.com^\nexample.org|\n";
+        store.save_source("ads", text).unwrap();
+        store
+            .save_meta(
+                "ads",
+                &telltale_filter::fetch::ListMeta {
+                    content_hash: Some(telltale_filter::fetch::content_hash(text)),
+                    bytes: text.len() as u64,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.node.data_dir =
+            telltale_config::SafeString::new(tmp.path().to_string_lossy()).expect("a temp path");
+        let mut settings = CompileSettings::from_config(&cfg);
+        let specs = [CompileSpec {
+            name: "ads".into(),
+            options: ListOptions::default(),
+        }];
+        let compiled = |settings: &CompileSettings| {
+            compile_if_changed(&store, settings, &specs, false, None)
+                .unwrap()
+                .map(|(report, _)| report.manifest)
+        };
+        let first = compiled(&settings).expect("nothing compiled yet");
+        assert_eq!((first.version, first.stats.regexes), (1, 0));
+        assert!(compiled(&settings).is_none(), "up to date");
+
+        // As the builds before this wrote it: neither field.
+        let path = settings.snapshots.join("1").join(MANIFEST);
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("compiler").is_some() && fields.remove("max_regexes").is_some());
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(
+            Snapshot::open(&settings.snapshots.join("1")).is_ok(),
+            "it still serves"
+        );
+        assert_eq!(compiled(&settings).expect("compiled again").version, 2);
+        assert!(compiled(&settings).is_none(), "once");
+
+        settings.max_regexes += 1;
+        assert_eq!(compiled(&settings).expect("another limit").version, 3);
+        assert!(compiled(&settings).is_none(), "once");
     }
 
     #[test]

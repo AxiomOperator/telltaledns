@@ -304,6 +304,8 @@ fn manifest(
 ) -> telltale_filter::snapshot::Manifest {
     telltale_filter::snapshot::Manifest {
         format: 1,
+        compiler: 0,
+        max_regexes: None,
         version,
         fst_shards: 1,
         created: 0,

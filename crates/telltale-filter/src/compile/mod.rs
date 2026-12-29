@@ -568,14 +568,7 @@ fn build(
     timings.merge = t.elapsed();
 
     stats.per_list = per_list;
-    let manifest = write_manifest(
-        dir,
-        &meta,
-        opts.version,
-        fst_shards(opts.threads),
-        names,
-        stats,
-    )?;
+    let manifest = write_manifest(dir, &meta, opts, fst_shards(opts.threads), names, stats)?;
     timings.total = started.elapsed();
     Ok(CompileReport {
         manifest,
@@ -713,6 +706,8 @@ fn live_matcher(
     }
     let manifest = Manifest {
         format: snapshot::FORMAT,
+        compiler: snapshot::COMPILER,
+        max_regexes: Some(opts.max_regexes as u64),
         version: opts.version,
         fst_shards: u32::try_from(fst_shards(opts.threads)).unwrap_or(1),
         created: SystemTime::now()
@@ -906,7 +901,7 @@ fn write_tables(
 fn write_manifest(
     dir: &Path,
     inputs: &[ListMeta],
-    version: u64,
+    opts: &CompileOptions,
     shards: usize,
     names: [u64; 3],
     mut stats: CompileStats,
@@ -941,7 +936,9 @@ fn write_manifest(
     }
     let manifest = Manifest {
         format: snapshot::FORMAT,
-        version,
+        compiler: snapshot::COMPILER,
+        max_regexes: Some(opts.max_regexes as u64),
+        version: opts.version,
         fst_shards: u32::try_from(shards).unwrap_or(1),
         created: SystemTime::now()
             .duration_since(UNIX_EPOCH)

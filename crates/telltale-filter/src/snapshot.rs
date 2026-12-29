@@ -65,6 +65,13 @@ pub fn shard_of(key: &[u8], shards: usize) -> usize {
     usize::try_from(h % shards as u64).unwrap_or(0)
 }
 
+/// REQ: FLT-001, FLT-003 (ADR-327) — how this build turns a list into rules. Raise it with any
+/// change to what a line means or to what a snapshot keeps of it: a node whose newest snapshot was
+/// compiled under another value compiles it again at its next start, with no list changed.
+/// 1: a regex that matches every name by accident is refused, and a regex rule with a modifier it
+/// can't carry is left out.
+pub const COMPILER: u32 = 1;
+
 pub const LISTSETS: &str = "listsets.bin";
 pub const MODRULES_FST: &str = "modrules.fst";
 pub const MODRULES: &str = "modrules.json";
@@ -83,6 +90,14 @@ pub fn blob_names(shards: usize) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub format: u32,
+    /// REQ: FLT-001, FLT-003 (ADR-327) — [`COMPILER`] of the build that compiled it (0: a build
+    /// from before it was recorded). A node that compiles does so again when its own differs.
+    #[serde(default)]
+    pub compiler: u32,
+    /// REQ: FLT-003 (ADR-101, ADR-327) — `[filter] max_regexes` it was compiled under (`None`: a
+    /// build from before it was recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_regexes: Option<u64>,
     pub version: u64,
     /// Domain FST shards per scope.
     pub fst_shards: u32,

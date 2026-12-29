@@ -103,7 +103,7 @@ telltale ctl lists refresh hagezi-pro   # refresh this one list now</code></pre>
       <tr><td><code>/^ad[0-9]+\./</code> or <code>(^|\.)doubleclick\.net$</code></td><td>AdBlock regex, or Pi-hole regex</td></tr>
     </tbody>
   </table></div>
-  <p class="muted">Rules that only make sense in a browser (cosmetic <code>##</code> rules, URL paths, <code>$third-party</code>) are counted as <i>unsupported</i> and skipped, not treated as errors. The <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/blocking.md#list-syntax">full syntax table</a> has every modifier.</p>
+  <p class="muted">Rules that only make sense in a browser (cosmetic <code>##</code> rules, URL paths, <code>$third-party</code>) are counted as <i>unsupported</i> and skipped, not treated as errors. So are regex rules with <code>$client</code>, <code>$denyallow</code>, or <code>$dnsrewrite</code>; a regex that matches every name by accident (<code>example.org|</code>) is <i>invalid</i>. The <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/blocking.md#list-syntax">full syntax table</a> has every modifier.</p>
 </section>
 
 <section id="answers">

@@ -21,6 +21,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
 
+use regex_syntax::hir::{Dot, Hir, HirKind, Look};
 use telltale_config::{ListKind, ListMatch};
 
 pub use self::modifiers::{Modifiers, Negatable};
@@ -368,6 +369,11 @@ fn adblock(l: &str, opts: ListOptions, out: &mut Vec<Rule>) -> LineKind {
         if pattern.contains('/') {
             return LineKind::Unsupported("URL path rule".into());
         }
+        // REQ: FLT-001 (ADR-017) — a rule is never applied without its restriction: the snapshot's
+        // regex rules carry no client, exception or rewrite, so such a rule is left out, and said.
+        if let Some(name) = regex_unsupported(&modifiers) {
+            return LineKind::Unsupported(format!("{name} is not supported on a regex rule"));
+        }
         return regex_rule(pattern, false, action, modifiers, out);
     }
     let (pat, mods) = match body.split_once('$') {
@@ -400,6 +406,20 @@ fn adblock(l: &str, opts: ListOptions, out: &mut Vec<Rule>) -> LineKind {
             push(out, action, pattern, modifiers)
         }
         Err(kind) => kind,
+    }
+}
+
+/// The modifier of `m` that a regex rule can't carry, if it has one ([`crate::snapshot::RegexRule`]
+/// holds only query types and `$important`).
+fn regex_unsupported(m: &Modifiers) -> Option<&'static str> {
+    if !m.client.is_empty() {
+        Some("$client")
+    } else if !m.denyallow.is_empty() {
+        Some("$denyallow")
+    } else if m.dnsrewrite.is_some() {
+        Some("$dnsrewrite")
+    } else {
+        None
     }
 }
 
@@ -494,15 +514,27 @@ fn regex_rule(
     }
     // REQ: FLT-003 / `05` §3.2 — reject what the linear-time engine can't compile
     // (backreferences, lookaround) here, so a bad pattern is reported against its line.
-    if let Err(e) = regex_syntax::ParserBuilder::new()
+    let hir = match regex_syntax::ParserBuilder::new()
         .case_insensitive(true)
         .build()
         .parse(pattern)
     {
-        let msg = e.to_string();
-        let last = msg.lines().last().unwrap_or("invalid regex").trim();
-        let first = last.strip_prefix("error: ").unwrap_or(last);
-        return LineKind::Invalid(format!("regex: {first}"));
+        Ok(hir) => hir,
+        Err(e) => {
+            let msg = e.to_string();
+            let last = msg.lines().last().unwrap_or("invalid regex").trim();
+            let first = last.strip_prefix("error: ").unwrap_or(last);
+            return LineKind::Invalid(format!("regex: {first}"));
+        }
+    };
+    // REQ: FLT-001 (ADR-327) — `example.org|` has an empty alternative, so it matches every name:
+    // one such line would block, or allow, everything. `.*` says that on purpose and is kept.
+    if matches_every_name(&hir) && !says_anything(&hir) {
+        return LineKind::Invalid(
+            "regex: matches every name (an empty alternative, or only optional parts); \
+             write `/.*/` if that is meant"
+                .into(),
+        );
     }
     push(
         out,
@@ -513,6 +545,63 @@ fn regex_rule(
         },
         modifiers,
     )
+}
+
+/// Whether `h` can match without reading a character, at some place that every name has: `(ads)?`
+/// anywhere, `^(ads)?` and `(^|\.)` at the start, `$` at the end. `^$` needs both ends at once, so
+/// it doesn't, and neither does `^(www)?$`.
+fn matches_every_name(h: &Hir) -> bool {
+    empty_match(h) != 0
+}
+
+/// Where `h` can match the empty string, as a set of [`ANYWHERE`], [`AT_START`] and [`AT_END`].
+fn empty_match(h: &Hir) -> u8 {
+    match h.kind() {
+        HirKind::Empty => ANYWHERE,
+        HirKind::Literal(_) | HirKind::Class(_) => 0,
+        HirKind::Look(look) => match look {
+            Look::Start | Look::StartLF | Look::StartCRLF => AT_START,
+            Look::End | Look::EndLF | Look::EndCRLF => AT_END,
+            Look::WordAsciiNegate | Look::WordUnicodeNegate => 0,
+            // Every name has a place where a word starts and one where it ends.
+            _ => ANYWHERE,
+        },
+        HirKind::Repetition(r) if r.min == 0 => ANYWHERE | empty_match(&r.sub),
+        HirKind::Repetition(r) => empty_match(&r.sub),
+        HirKind::Capture(c) => empty_match(&c.sub),
+        HirKind::Concat(parts) => parts.iter().map(empty_match).fold(ANYWHERE, |a, b| {
+            let mut both = 0;
+            // The start and the end are never the same place in a name.
+            for place in [AT_START, AT_END] {
+                if a & (ANYWHERE | place) != 0
+                    && b & (ANYWHERE | place) != 0
+                    && (a | b) & place != 0
+                {
+                    both |= place;
+                }
+            }
+            both | (a & b & ANYWHERE)
+        }),
+        HirKind::Alternation(any) => any.iter().fold(0, |set, h| set | empty_match(h)),
+    }
+}
+
+const ANYWHERE: u8 = 1;
+const AT_START: u8 = 2;
+const AT_END: u8 = 4;
+
+/// Whether `h`, which matches every name, says so with a `.*`.
+fn says_anything(h: &Hir) -> bool {
+    match h.kind() {
+        HirKind::Repetition(r) => {
+            r.min == 0
+                && r.max.is_none()
+                && (*r.sub == Hir::dot(Dot::AnyCharExceptLF) || *r.sub == Hir::dot(Dot::AnyChar))
+        }
+        HirKind::Capture(c) => says_anything(&c.sub),
+        HirKind::Concat(parts) | HirKind::Alternation(parts) => parts.iter().any(says_anything),
+        _ => false,
+    }
 }
 
 impl fmt::Display for Rule {

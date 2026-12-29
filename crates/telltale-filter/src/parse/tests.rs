@@ -378,3 +378,88 @@ fn flt_003_fast_path_matches_the_general_parser() {
         "the fast path was taken {fast_taken} times"
     );
 }
+
+/// REQ: FLT-001 (ADR-327) — a regex that matches every name by accident is refused with its line,
+/// in a block list (it would block everything) and in an allow list (it would turn blocking off).
+/// One that says so (`.*`), and one whose optional part isn't all there is, are kept.
+#[test]
+fn flt_001_a_regex_matching_every_name_by_accident_is_invalid() {
+    let allow = ListOptions {
+        kind: ListKind::Allow,
+        ..ListOptions::default()
+    };
+    for line in [
+        "example.org|",
+        "ads|tracker|",
+        "(ads|)",
+        "ads||tracker",
+        "/ads|/",
+        "@@/ads|/",
+        "(ads)?",
+        "[a-z]*;querytype=A",
+        "example.org|;invert",
+        "^(ads)?",
+        "ads|^",
+        "ads|$",
+        "(^|\\.)",
+        "(ads)?$",
+        "\\b(ads)?",
+    ] {
+        for opts in [ListOptions::default(), allow] {
+            let got = one_with(line, opts);
+            assert!(
+                got.starts_with("Invalid(\"regex: matches every name"),
+                "{line}: {got}"
+            );
+        }
+    }
+    for (line, want) in [
+        ("/.*/", "block regex /.*/"),
+        ("^.*$", "block regex /^.*$/"),
+        ("(.*)", "block regex /(.*)/"),
+        ("ads|tracker", "block regex /ads|tracker/"),
+        ("(^|\\.)ads\\.", "block regex /(^|\\.)ads\\./"),
+        ("^(|www\\.)ads\\.", "block regex /^(|www\\.)ads\\./"),
+        ("^(www)?$", "block regex /^(www)?$/"),
+        ("^.*", "block regex /^.*/"),
+        ("^$", "block regex /^$/"),
+        ("^[a-z]+$", "block regex /^[a-z]+$/"),
+        ("^(.+\\.)?ads$", "block regex /^(.+\\.)?ads$/"),
+        ("(^|\\.)$", "block regex /(^|\\.)$/"),
+        // Not regexes: AdBlock's end anchor.
+        ("||example.org^|", "block subtree example.org"),
+        ("example.org^|", "block subtree example.org"),
+    ] {
+        assert_eq!(one(line), want, "{line}");
+    }
+}
+
+/// REQ: FLT-001 (ADR-017, ADR-327) — a regex rule can't carry `$client`, `$denyallow` or
+/// `$dnsrewrite`, so a line with one is left out and says why: it is never applied to everyone.
+/// The modifiers it can carry still work, and so do these on a name.
+#[test]
+fn flt_001_a_regex_rule_is_never_applied_without_its_modifier() {
+    for (line, name) in [
+        ("/^ads\\./$client=192.168.1.5", "$client"),
+        ("/^ads\\./$client=~192.168.1.5", "$client"),
+        ("@@/^ads\\./$client=tv,important", "$client"),
+        ("/^ads\\./$denyallow=ads.example.com", "$denyallow"),
+        ("/^ads\\./$dnsrewrite=NXDOMAIN", "$dnsrewrite"),
+        ("@@/^ads\\./$dnsrewrite", "$dnsrewrite"),
+        ("/^ads\\./$dnstype=A,client=tv", "$client"),
+    ] {
+        assert_eq!(
+            one(line),
+            format!("Unsupported(\"{name} is not supported on a regex rule\")"),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        one("/^ads\\./$important,dnstype=A"),
+        "block regex /^ads\\./ $important,dnstype=A"
+    );
+    assert_eq!(
+        one("||ads.example.com^$client=192.168.1.5"),
+        "block subtree ads.example.com $client='192.168.1.5'"
+    );
+}
