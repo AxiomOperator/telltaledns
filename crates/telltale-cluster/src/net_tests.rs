@@ -658,6 +658,130 @@ async fn delay_proxy(to: SocketAddr, one_way: Duration) -> SocketAddr {
     addr
 }
 
+/// A TCP proxy to `to` that goes silent like a peer that lost power: while `stalled`, a connection
+/// that has carried 64 KiB to the client carries nothing more, and stays open.
+async fn stalling_proxy(to: SocketAddr, stalled: Arc<std::sync::atomic::AtomicBool>) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = l.accept().await {
+            let stalled = Arc::clone(&stalled);
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(to).await else {
+                    return;
+                };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let up = tokio::spawn(async move { tokio::io::copy(&mut cr, &mut sw).await });
+                let (mut buf, mut sent) = (vec![0u8; 16 * 1024], 0);
+                while let Ok(n @ 1..) = sr.read(&mut buf).await {
+                    if sent > 64 * 1024 && stalled.load(Ordering::Relaxed) {
+                        std::future::pending::<()>().await;
+                    }
+                    sent += n;
+                    if cw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                up.abort();
+            });
+        }
+    });
+    addr
+}
+
+/// REQ: CLU-001, CLU-003 — a primary that goes silent in the middle of a fetch doesn't hold the
+/// replica: the fetch fails after [`FETCH_IDLE`] and is tried again, and a newer epoch or a
+/// shutdown ends it at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_003_a_fetch_from_a_silent_primary_ends() {
+    let (pdir, rdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let addr = free_port().await;
+    let stalled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let url = format!(
+        "https://{}",
+        stalling_proxy(addr, Arc::clone(&stalled)).await
+    );
+    let primary_id = Identity::init(pdir.path(), "home", vec![url], "home-pi").unwrap();
+    let replica_id = join_to(
+        &primary_id,
+        rdir.path(),
+        "k8s",
+        crate::node::TokenGrants::default(),
+        vec![],
+    );
+    let primary = Cluster::new(primary_id, "0.1.0");
+    let replica = Cluster::new(replica_id, "0.1.0");
+    let store = BlobStore::open(rdir.path()).unwrap();
+    let (stop_tx, stop) = watch::channel(false);
+    tokio::spawn(serve(Arc::clone(&primary), addr, stop.clone()));
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let start = |stop: watch::Receiver<bool>| {
+        let applied = Arc::clone(&applied);
+        tokio::spawn(follow(
+            Arc::clone(&replica),
+            store.clone(),
+            (0, 0),
+            move |m| {
+                applied.lock().unwrap().push(m.seq);
+                async { Ok(()) }
+            },
+            stop,
+        ))
+    };
+    let follower = start(stop.clone());
+    tokio::spawn(dial(Arc::clone(&replica), stop.clone()));
+
+    let shards = [random_blob(4 << 20, 1), random_blob(4 << 20, 2)];
+    publish(&primary, pdir.path(), 1, b"{\"v\":1}", &shards);
+    wait_until("the fetch gives up", || {
+        replica
+            .sync_status()
+            .error
+            .is_some_and(|e| e.contains("sent nothing"))
+    })
+    .await;
+    assert!(applied.lock().unwrap().is_empty());
+    // The primary is back: the next try gets it.
+    stalled.store(false, Ordering::Relaxed);
+    wait_until("the version is applied", || *applied.lock().unwrap() == [1]).await;
+
+    // Silent again in the next one, and a newer epoch is known: that fetch is over, and what it
+    // was for is not applied, though the old primary is back.
+    stalled.store(true, Ordering::Relaxed);
+    publish(
+        &primary,
+        pdir.path(),
+        2,
+        b"{\"v\":2}",
+        &[random_blob(4 << 20, 3)],
+    );
+    let incoming = replica.incoming();
+    wait_until("the version is known", || {
+        let signed = incoming.borrow().clone();
+        signed.is_some_and(|m| verify_now(&replica, &m).is_ok_and(|m| m.seq == 2))
+    })
+    .await;
+    tokio::time::sleep(FETCH_IDLE / 4).await;
+    replica.set_role(Role::Replica, 5).unwrap();
+    stalled.store(false, Ordering::Relaxed);
+    tokio::time::sleep(FETCH_IDLE * 2).await;
+    assert_eq!(*applied.lock().unwrap(), [1], "a former primary's version");
+
+    // A shutdown during one ends the follower well before the fetch would give up.
+    replica.set_role(Role::Replica, 1).unwrap();
+    follower.abort();
+    stalled.store(true, Ordering::Relaxed);
+    let follower = start(stop.clone());
+    tokio::time::sleep(FETCH_IDLE / 4).await;
+    let _ = stop_tx.send(true);
+    tokio::time::timeout(FETCH_IDLE / 4, follower)
+        .await
+        .expect("the follower ends with the node")
+        .unwrap();
+}
+
 fn random_blob(n: usize, seed: u8) -> Vec<u8> {
     (0..n)
         .map(|i| {

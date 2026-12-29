@@ -2637,11 +2637,16 @@ impl Cluster {
         let tls = self
             .connect_for_fetch(&client_config(&self.identity.reload())?, named)
             .await?;
-        let (send, conn) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-                .await
-                .map_err(|e| e.to_string())?;
-        let conn = tokio::spawn(conn);
+        let silent = || format!("the primary sent nothing for {} s", FETCH_IDLE.as_secs());
+        let handshake =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls));
+        let (send, conn) = heard(handshake)
+            .await
+            .map_err(|_| silent())?
+            .map_err(|e| e.to_string())?;
+        // Ends with this fetch, also one that is given up half-way ([`follow`]).
+        let mut connection = tokio::task::JoinSet::new();
+        connection.spawn(conn);
         let n = missing.len();
         let mut set = tokio::task::JoinSet::new();
         let mut queue = missing.into_iter();
@@ -2649,40 +2654,16 @@ impl Cluster {
         loop {
             while set.len() < FETCH_PARALLEL {
                 let Some(b) = queue.next() else { break };
-                let (mut send, store) = (send.clone(), store.clone());
-                set.spawn(async move {
-                    let r = send
-                        .send_request(
-                            Request::get(format!(
-                                "https://{CLUSTER_NAME}/cluster/v1/blob/{}",
-                                b.hash
-                            ))
-                            .body(Full::new(Bytes::new()))
-                            .map_err(|e| e.to_string())?,
-                        )
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if !r.status().is_success() {
-                        return Err(format!("blob {}: {}", b.name, r.status()));
-                    }
-                    let bytes = Limited::new(r.into_body(), MAX_BLOB)
-                        .collect()
-                        .await
-                        .map_err(|e| format!("blob {}: {e}", b.name))?
-                        .to_bytes();
-                    tokio::task::spawn_blocking(move || store.put(&b, &bytes))
-                        .await
-                        .map_err(|e| e.to_string())?
-                });
+                set.spawn(fetch_blob(send.clone(), b, store.clone()));
             }
             match set.join_next().await {
                 None => break,
                 Some(Ok(Ok(()))) => {}
-                Some(Ok(Err(e))) => result = Err(e),
+                Some(Ok(Err(FetchError::Silent))) => return Err(silent()),
+                Some(Ok(Err(FetchError::Other(e)))) => result = Err(e),
                 Some(Err(e)) => result = Err(e.to_string()),
             }
         }
-        conn.abort();
         result
     }
 
@@ -4106,6 +4087,64 @@ async fn futures_join_all<F: std::future::Future>(
     out.into_iter().flatten().collect()
 }
 
+/// REQ: CLU-001, CLU-003 — how long a fetch waits for the primary's next bytes. A primary that lost
+/// power or its network says nothing more and closes nothing: without a bound the replica would
+/// wait for it until it is restarted, and take in no later version, from the next primary either.
+/// It bounds the silence and not the fetch, so a slow link with a large filter still gets there.
+#[cfg(not(test))]
+const FETCH_IDLE: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const FETCH_IDLE: Duration = Duration::from_secs(2);
+
+/// Why one blob wasn't fetched.
+enum FetchError {
+    /// The primary went silent ([`FETCH_IDLE`]): the others on the connection wait in vain too.
+    Silent,
+    Other(String),
+}
+
+impl From<String> for FetchError {
+    fn from(e: String) -> Self {
+        Self::Other(e)
+    }
+}
+
+/// `step` of a fetch, or [`FetchError::Silent`] when it takes longer than [`FETCH_IDLE`].
+async fn heard<T>(step: impl Future<Output = T>) -> Result<T, FetchError> {
+    tokio::time::timeout(FETCH_IDLE, step)
+        .await
+        .map_err(|_| FetchError::Silent)
+}
+
+/// Gets the blob `b` over `send` and puts it into `store`, which checks its hash.
+async fn fetch_blob(
+    mut send: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    b: BlobRef,
+    store: BlobStore,
+) -> Result<(), FetchError> {
+    let req = Request::get(format!("https://{CLUSTER_NAME}/cluster/v1/blob/{}", b.hash))
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| e.to_string())?;
+    let r = heard(send.send_request(req))
+        .await?
+        .map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("blob {}: {}", b.name, r.status()).into());
+    }
+    let mut body = Limited::new(r.into_body(), MAX_BLOB);
+    let mut bytes = Vec::new();
+    while let Some(frame) = heard(body.frame()).await? {
+        let frame = frame.map_err(|e| format!("blob {}: {e}", b.name))?;
+        if let Some(data) = frame.data_ref() {
+            bytes.extend_from_slice(data);
+        }
+    }
+    tokio::task::spawn_blocking(move || store.put(&b, &bytes))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(())
+}
+
 /// How long a failed fetch or apply waits before trying the same manifest again.
 const SYNC_RETRY: Duration = Duration::from_secs(2);
 
@@ -4246,7 +4285,21 @@ pub async fn follow<F, Fut>(
             // REQ: CLU-001 (ADR-205) — from the primary this version names, which may still be a
             // replica in the member table (an older peer that was elected on an open stream).
             let named = NamedPrimary::of(&m, &cluster.identity.registry());
-            let result = match cluster.fetch_from(&refs, &store, named.as_ref()).await {
+            // REQ: CLU-001, CLU-003 — a shutdown or a new epoch ends a fetch at once (the primary it
+            // reads from may be gone). A newer version of the same epoch doesn't: under frequent
+            // changes a large file would never arrive whole.
+            let mut role = cluster.role_watch();
+            let fetched = tokio::select! {
+                // In this order: a fetch that ends as the epoch changes isn't applied.
+                biased;
+                _ = stop.changed() => return,
+                _ = role.wait_for(|(_, e)| *e > m.epoch) => {
+                    debug!(seq = m.seq, epoch = m.epoch, "cluster: a newer epoch: not fetching this version");
+                    break;
+                }
+                r = cluster.fetch_from(&refs, &store, named.as_ref()) => r,
+            };
+            let result = match fetched {
                 Ok(n) => apply(m.clone()).await.map(|()| n),
                 Err(e) => Err(format!("fetching from the primary: {e}")),
             };
