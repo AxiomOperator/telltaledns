@@ -138,6 +138,7 @@ impl Node {
                     by: "ops".to_owned(),
                     reason: "freeze before the upgrade".to_owned(),
                 }),
+                unpinned: None,
             }
             .save(&telltale_cluster::node::dir_of(dir.path()))
             .unwrap();

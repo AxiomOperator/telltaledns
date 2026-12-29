@@ -208,6 +208,23 @@ pub(crate) struct State {
     pub(crate) active: Option<Active>,
     #[serde(default)]
     pub(crate) pinned: Option<PinInfo>,
+    /// REQ: CLU-013 — the newest version (epoch, seq) this node held when an operator unpinned the
+    /// cluster on it: a pin in that version or an older one is over, whatever `applied.json` says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unpinned: Option<(u64, u64)>,
+}
+
+/// REQ: CLU-013 — drops the pin this node kept from when it was the primary: called once a newer
+/// primary's version is applied, which says itself whether the cluster is pinned.
+pub(crate) fn forget_own_pin(cdir: &Path) -> std::io::Result<()> {
+    let mut state = State::load(cdir);
+    if state.pinned.take().is_some() {
+        state.save(cdir)?;
+    }
+    match std::fs::remove_file(cdir.join(PINNED)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 impl State {

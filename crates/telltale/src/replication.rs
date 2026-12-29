@@ -1057,6 +1057,11 @@ async fn apply(
     }
     let json = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
     write_atomic(&cdir.join(APPLIED), &json).map_err(|e| e.to_string())?;
+    // REQ: CLU-013 — this version says whether the cluster is pinned; a pin this node made when it
+    // was the primary is over.
+    if let Err(e) = rollout::forget_own_pin(&cdir) {
+        warn!("cluster: can't drop this node's former pin: {e}");
+    }
     // REQ: OBS-033 — the marker: a replica knows the version and whether Git made it, not who.
     if let Some(a) = crate::annotations::get() {
         a.set_provenance(crate::annotations::Provenance {
@@ -1503,9 +1508,54 @@ struct Primary {
     last_failure: Option<rollout::Failure>,
     counts: std::collections::BTreeMap<String, u64>,
     canaries_offline_since: Option<u64>,
+    /// REQ: CLU-013 — the node started on a pin that is over ([`Primary::open_pin`]): it goes back
+    /// to its own configuration before it publishes.
+    pin_over: bool,
 }
 
 impl Primary {
+    /// REQ: CLU-013 — the pin a primary starts with. A pin survives failover: a replica promoted
+    /// from a pinned version keeps serving it, pinned. The newest version this node holds decides,
+    /// its own or the one it applied: `applied.json` keeps the version of the promotion for as long
+    /// as the node is the primary, so its pin is taken only while nothing newer was published here
+    /// and nobody unpinned the cluster since; and a pin this node made as an earlier primary is
+    /// over once it applied a newer version. Returns whether files of a pin that is over were left.
+    fn open_pin(
+        cdir: &Path,
+        last: &Published,
+        versions: &rollout::Versions,
+        inherited: Option<&ClusterManifest>,
+        ro: &mut rollout::State,
+    ) -> bool {
+        let own = versions
+            .entries
+            .last()
+            .map_or((0, 0), |e| (e.epoch, e.seq))
+            .max((last.epoch, last.seq))
+            .max(ro.unpinned.unwrap_or_default());
+        if let Some(m) = inherited
+            && (m.epoch, m.seq) > own
+            && ro.pinned != m.pinned
+        {
+            ro.pinned.clone_from(&m.pinned);
+            if let Some(pin) = &m.pinned {
+                info!(to = ?pin.to, "cluster: the cluster is pinned: staying pinned as its primary");
+                if let Ok(b) = serde_json::to_vec_pretty(m) {
+                    let _ = write_atomic(&cdir.join(rollout::PINNED), &b);
+                }
+            }
+            if let Err(e) = ro.save(cdir) {
+                warn!("cluster: can't record the pin: {e}");
+            }
+        }
+        if ro.pinned.is_some() || !cdir.join(rollout::PINNED).exists() {
+            return false;
+        }
+        info!("cluster: this node's pin is over: serving its own configuration");
+        let _ = std::fs::remove_file(cdir.join(rollout::PINNED));
+        true
+    }
+
     fn open(cluster: Arc<Cluster>, sources: Arc<Sources>, emergency: bool) -> Option<Self> {
         let cfg = sources.config.load_full();
         let cdir = node::dir_of(data_dir(&cfg));
@@ -1536,18 +1586,7 @@ impl Primary {
                 "cluster: the rollout in progress starts again after the restart"
             );
         }
-        // REQ: CLU-013 — a pin survives failover: a replica promoted from a pinned version keeps
-        // serving it, pinned.
-        if ro.pinned.is_none()
-            && let Some(m) = inherited.as_ref()
-            && let Some(pin) = m.pinned.clone()
-        {
-            info!(to = ?pin.to, "cluster: the cluster is pinned: staying pinned as its primary");
-            ro.pinned = Some(pin);
-            if let Ok(b) = serde_json::to_vec_pretty(m) {
-                let _ = write_atomic(&cdir.join(rollout::PINNED), &b);
-            }
-        }
+        let pin_over = Self::open_pin(&cdir, &last, &versions, inherited.as_ref(), &mut ro);
         let stable = (last.epoch, last.seq);
         let stable_shared = std::fs::read(cdir.join("published-config.json")).unwrap_or_default();
         Some(Self {
@@ -1577,6 +1616,7 @@ impl Primary {
             last_failure: None,
             counts: std::collections::BTreeMap::new(),
             canaries_offline_since: None,
+            pin_over,
         })
     }
 
@@ -2506,14 +2546,21 @@ impl Primary {
     /// REQ: CLU-013 — unpins: this node serves its own configuration again, and the next pass
     /// publishes it (through a rollout when canaries are set).
     async fn unpin(&mut self, by: &str) -> rollout::Reply {
-        if self.ro.pinned.take().is_none() {
-            return Err((
-                telltale_api::problem::Code::Conflict,
-                "the cluster isn't pinned".into(),
-            ));
+        use telltale_api::problem::Code;
+        let Some(pin) = self.ro.pinned.take() else {
+            return Err((Code::Conflict, "the cluster isn't pinned".into()));
+        };
+        // On disk before anything else: the version this node was promoted from may still say
+        // pinned, and a restart must not take that up again.
+        let applied = self.inherited.as_ref().map(|m| (m.epoch, m.seq));
+        let before = self.ro.unpinned;
+        self.ro.unpinned = applied.max(Some((self.last.epoch, self.last.seq)));
+        if let Err(e) = self.ro.save(&self.cdir) {
+            self.ro.pinned = Some(pin);
+            self.ro.unpinned = before;
+            return Err((Code::Internal, format!("can't record it: {e}")));
         }
         let _ = std::fs::remove_file(self.cdir.join(rollout::PINNED));
-        let _ = self.ro.save(&self.cdir);
         self.force = true;
         self.cluster.event(
             "unpinned",
@@ -2688,6 +2735,8 @@ async fn publish_loop(
     // REQ: CLU-013 — a pinned primary serves the pinned version from the start.
     if let (Some(m), Some(store)) = (p.pinned_manifest(), p.store.clone()) {
         apply_pin_locally(&sources, &store, &m).await;
+    } else if p.pin_over {
+        unapply_pin_locally(&sources).await;
     }
     loop {
         // REQ: CLU-005 — in automatic failover, publish only while the lease holds (ADR-056).
@@ -3683,6 +3732,96 @@ mod tests {
             "published"
         );
         serde_json::from_slice(&g.shared).unwrap()
+    }
+
+    /// The version `applied.json` of the node at `dir` holds, said to be pinned.
+    fn pin_the_applied(dir: &Path) -> PinInfo {
+        let path = node::dir_of(dir).join(APPLIED);
+        let mut m: ClusterManifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let pin = PinInfo {
+            to: (1, 3),
+            since_ms: 1,
+            by: "admin".into(),
+            reason: "bad list".into(),
+        };
+        m.pinned = Some(pin.clone());
+        std::fs::write(&path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        pin
+    }
+
+    /// REQ: CLU-013 — a cluster unpinned after a failover stays unpinned: the version the primary
+    /// was promoted from still says pinned, and neither a restart before the next publication nor
+    /// one after it takes that up again.
+    #[tokio::test]
+    async fn clu_013_an_unpinned_cluster_is_not_pinned_again_by_a_restart() {
+        for published_after in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            applied_version(dir.path(), &own_config(dir.path(), CLUSTER_PROXY), true);
+            let pin = pin_the_applied(dir.path());
+            let pinned_file = node::dir_of(dir.path()).join(rollout::PINNED);
+            let src = Arc::new(crate::http::tests::sources_in(dir.path()));
+            let mut p = publisher(dir.path(), &src);
+            assert_eq!(p.ro.pinned, Some(pin.clone()), "a pin survives failover");
+            assert!(pinned_file.exists() && !p.pin_over);
+            // Also after a restart before anything is published.
+            drop(p);
+            p = publisher(dir.path(), &src);
+            assert_eq!(p.ro.pinned, Some(pin));
+
+            p.unpin("admin").await.unwrap();
+            if published_after {
+                let Gather::Ready(g) = p.gather().await else {
+                    panic!("nothing to publish");
+                };
+                p.publish(2, &g);
+            }
+            drop(p);
+            let mut p = publisher(dir.path(), &src);
+            assert_eq!(p.ro.pinned, None, "published after: {published_after}");
+            assert!(!pinned_file.exists());
+            assert!(p.unpin("admin").await.is_err(), "not pinned");
+        }
+    }
+
+    /// REQ: CLU-013 — the newest version decides: a node that pinned as an earlier primary and then
+    /// applied a newer version that isn't pinned is not pinned when it is promoted again, also
+    /// when a build from before that was cleared at the apply left its files; and one that applied
+    /// a newer pinned version takes that pin.
+    #[tokio::test]
+    async fn clu_013_a_former_primarys_pin_ends_with_the_version_it_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        applied_version(dir.path(), &own_config(dir.path(), CLUSTER_PROXY), true);
+        let cdir = node::dir_of(dir.path());
+        pin_the_applied(dir.path());
+        let src = Arc::new(crate::http::tests::sources_in(dir.path()));
+        drop(publisher(dir.path(), &src));
+        let files = || {
+            (
+                rollout::State::load(&cdir).pinned,
+                cdir.join(rollout::PINNED).exists(),
+            )
+        };
+        assert!(files().0.is_some() && files().1);
+
+        // A later primary's version, not pinned.
+        let newer = own_config(dir.path(), CLUSTER_PROXY);
+        write_applied_at(dir.path(), &cluster_id(dir.path()), &newer, (3, 9));
+        let p = publisher(dir.path(), &src);
+        assert!(p.ro.pinned.is_none() && p.pin_over);
+        drop(p);
+        assert_eq!(files(), (None, false));
+
+        // And a pinned one after it.
+        write_applied_at(dir.path(), &cluster_id(dir.path()), &newer, (4, 10));
+        let pin = pin_the_applied(dir.path());
+        assert_eq!(publisher(dir.path(), &src).ro.pinned, Some(pin));
+        assert!(files().1);
+
+        // What an apply does.
+        rollout::forget_own_pin(&cdir).unwrap();
+        assert_eq!(files(), (None, false));
+        rollout::forget_own_pin(&cdir).unwrap();
     }
 
     const GITOPS: &str = "[cluster]\nconfig_source = \"gitops\"\n";

@@ -261,6 +261,7 @@ fn clu_013_version_history_rotates_and_protects_its_blobs() {
     let s = State {
         active: Some(active(Some(1.0))),
         pinned: None,
+        unpinned: None,
     };
     s.save(tmp.path()).unwrap();
     assert_eq!(State::load(tmp.path()), s);
