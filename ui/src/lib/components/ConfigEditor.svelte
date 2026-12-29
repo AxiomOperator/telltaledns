@@ -208,6 +208,7 @@
   $effect(() => {
     if (!touched) opened = draft;
   });
+  // Heard before the field itself hears it: its change is then already one of someone.
   const touch = () => (touched = true);
   let activeTab = $state('configured');
   let tablist = $state<HTMLDivElement>();
@@ -585,7 +586,7 @@
       <button onclick={() => (editing = null)}>{t('Done')}</button>
     {:else}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-      <form class="form" onsubmit={check} oninput={touch} onchange={touch} onclick={touch}>
+      <form class="form" onsubmit={check} oninputcapture={touch} onchangecapture={touch} onclickcapture={touch}>
         <GitopsNotice role={role ?? 'operator'} mode="node" />
         {#if notice}<p class="notice warn small" role="note" data-testid="editor-notice">{notice}</p>{/if}
         {#if editing.entry && entryNotice}
