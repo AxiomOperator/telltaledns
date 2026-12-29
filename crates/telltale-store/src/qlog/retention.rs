@@ -456,3 +456,36 @@ impl ClockWatch {
         (step.abs() >= Self::STEP_S).then_some(step)
     }
 }
+
+/// REQ: OBS-003, API-006 (ADR-332) — keeps deletion by age waiting while the wall clock can't be
+/// trusted: a clock set years ahead makes everything look expired, and what is deleted then doesn't
+/// come back when the clock is put right. Byte limits don't wait.
+#[derive(Debug, Clone, Copy)]
+pub struct AgeHold {
+    watch: ClockWatch,
+    until: Option<Instant>,
+}
+
+impl AgeHold {
+    /// How long the clock must run without a step before age counts again.
+    pub const HOLD: Duration = Duration::from_hours(24);
+
+    /// `newest_s` is the time of the newest record held at the start: a clock more than [`Self::HOLD`]
+    /// past it may have been stepped while the process was down (or the node was off), so age waits
+    /// as after a step.
+    pub fn new(wall_s: u64, mono: Instant, newest_s: Option<u64>) -> Self {
+        let gap = newest_s.is_some_and(|n| wall_s.saturating_sub(n) > Self::HOLD.as_secs());
+        Self {
+            watch: ClockWatch::new(wall_s, mono),
+            until: gap.then(|| mono + Self::HOLD),
+        }
+    }
+
+    /// Whether deletion by age waits now. Called at every pass: the step is found between two calls.
+    pub fn held(&mut self, wall_s: u64, mono: Instant) -> bool {
+        if self.watch.check(wall_s, mono).is_some() {
+            self.until = Some(mono + Self::HOLD);
+        }
+        self.until.is_some_and(|u| mono < u)
+    }
+}

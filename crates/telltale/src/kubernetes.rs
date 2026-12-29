@@ -782,7 +782,7 @@ const BUILT_SLACK_S: u64 = 300;
 /// permission on Gateways must not stop pods being named).
 const GW_WAIT_S: u64 = 20;
 /// Most bytes of a table sent to a peer: the cluster channel's frame limit less its headroom. The
-/// names are left out first when the body is over it, never the workloads.
+/// names are left out first when the body is over it, and then it is compressed; never the workloads.
 const MAX_BODY: usize = (1 << 20) - 1024 - 4096;
 
 /// REQ: DNS-023 — the table as it is sent or saved: the workloads and the zones' names.
@@ -794,18 +794,64 @@ fn wire_of(src: &crate::http::Sources, built_s: u64) -> Wire {
     w
 }
 
-/// REQ: DNS-023 (ADR-306) — `w` as bytes for a peer; the names are shed when the body is over the
-/// frame limit (counted in the status), the workloads never.
+/// Most bytes a compressed table may hold: far past [`MAX_ADDRESSES`] pods with their labels.
+const MAX_UNPACKED: u64 = 32 << 20;
+/// How a zstd frame starts (RFC 8878); a table as JSON starts with `{`.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// REQ: DNS-023 (ADR-306), FLT-017, CLU-009 — `w` as bytes for a peer; the names are shed when the
+/// body is over the frame limit (counted in the status), the workloads never: a table that is still
+/// over it (some thousand pods) goes compressed, names included. A peer on an older build can't read
+/// that one, and couldn't be sent it before either.
 fn body_of(src: &crate::http::Sources, mut w: Wire) -> Result<Vec<u8>, String> {
-    let mut body = serde_json::to_vec(&w).map_err(|e| e.to_string())?;
-    if body.len() > MAX_BODY && w.names.take().is_some() {
-        src.pipeline.kube.error(
-            "table",
-            "the names of the zones left out: the table is too large to send",
+    let full = serde_json::to_vec(&w).map_err(|e| e.to_string())?;
+    if full.len() <= MAX_BODY {
+        return Ok(full);
+    }
+    let shed = "the names of the zones left out: the table is too large to send";
+    let kube = &src.pipeline.kube;
+    let mut plain = None;
+    if w.names.take().is_some() {
+        let body = serde_json::to_vec(&w).map_err(|e| e.to_string())?;
+        if body.len() <= MAX_BODY {
+            kube.error("table", shed);
+            return Ok(body);
+        }
+        plain = Some(body);
+    }
+    let pack = |b: &[u8]| zstd::bulk::compress(b, 3).map_err(|e| e.to_string());
+    let mut body = pack(&full)?;
+    if body.len() > MAX_BODY
+        && let Some(plain) = plain
+    {
+        kube.error("table", shed);
+        body = pack(&plain)?;
+    }
+    if body.len() > MAX_BODY {
+        let e = format!(
+            "too large to send to the other nodes ({} KiB, compressed): they keep the last one they got",
+            body.len() / 1024
         );
-        body = serde_json::to_vec(&w).map_err(|e| e.to_string())?;
+        kube.error("table", &e);
+        return Err(e);
     }
     Ok(body)
+}
+
+/// A peer's table as JSON: as it came, or unpacked, within [`MAX_UNPACKED`].
+fn unpacked(body: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    use std::io::Read as _;
+    if !body.starts_with(&ZSTD_MAGIC) {
+        return Ok(body.into());
+    }
+    let mut out = Vec::new();
+    zstd::stream::Decoder::new(body)
+        .and_then(|d| d.take(MAX_UNPACKED + 1).read_to_end(&mut out))
+        .map_err(|e| format!("bad table: {e}"))?;
+    if out.len() as u64 > MAX_UNPACKED {
+        return Err("bad table: too large".into());
+    }
+    Ok(out.into())
 }
 
 /// The history in a persisted or received table.
@@ -2033,7 +2079,8 @@ fn apply_saved_names(cfg: &telltale_config::Config, kube: &Kube, saved: Option<&
 
 fn receive(src: &crate::http::Sources, body: &[u8]) -> Result<Vec<u8>, String> {
     let kube = &src.pipeline.kube;
-    let mut w: Wire = serde_json::from_slice(body).map_err(|e| format!("bad table: {e}"))?;
+    let body = unpacked(body)?;
+    let mut w: Wire = serde_json::from_slice(&body).map_err(|e| format!("bad table: {e}"))?;
     // REQ: DNS-023 — a time far ahead of this node's clock would freeze the later tables.
     w.built_s = w.built_s.min(now_s() + BUILT_SLACK_S);
     if w.built_s < kube.table_s.load(Ordering::Relaxed) {
@@ -2169,7 +2216,14 @@ async fn push(src: &Arc<crate::http::Sources>) {
         if let Err(e) = r
             && !e.contains("unknown call")
         {
-            tracing::debug!("kubernetes: pushing the table to {peer}: {e}");
+            // REQ: FLT-017, OBS-015 — that node names pods from an older table meanwhile.
+            src.pipeline
+                .kube
+                .sync_failed
+                .fetch_add(1, Ordering::Relaxed);
+            src.pipeline
+                .kube
+                .log_once(&format!("the table didn't reach {peer}: {e}"));
         }
     }
 }
@@ -2185,8 +2239,9 @@ async fn pull(src: &Arc<crate::http::Sources>) {
     let mut best_s = 0;
     for (_, r) in cluster.call_all(KIND, &[], DEADLINE).await {
         let Ok(body) = r else { continue };
-        let built: u64 = serde_json::from_slice::<Value>(&body)
+        let built: u64 = unpacked(&body)
             .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v.get("built_s").and_then(Value::as_u64))
             .unwrap_or(0);
         if built >= best_s {

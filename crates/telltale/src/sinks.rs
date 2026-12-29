@@ -2061,7 +2061,7 @@ fn syslog_writer(
     let mut next_tls_try = Instant::now();
     let mut tls_warned = false;
     let sni = c.tls_server_name.as_deref();
-    let mut sock: Option<UdpSocket> = None;
+    let mut udp = UdpCollector::default();
     let mut tcp: Option<SyslogStream> = None;
     let mut warned = false;
     loop {
@@ -2106,7 +2106,7 @@ fn syslog_writer(
         let mut tls_failed = false;
         let result = match scheme {
             "unix" => send_unix_syslog(&target, &msg),
-            "udp" => send_udp_syslog(&target, &msg, &mut sock),
+            "udp" => udp.send(&target, &msg),
             _ => send_stream_syslog(
                 &target,
                 tls_cache.as_ref().map(TlsClientCache::current),
@@ -2178,9 +2178,47 @@ fn udp_send_any(
     Err(last)
 }
 
-fn send_udp_syslog(target: &str, msg: &str, sock: &mut Option<UdpSocket>) -> Result<(), String> {
-    let addrs = resolve_syslog_addrs(target)?;
-    udp_send_any(&addrs, msg, sock)
+/// How long a UDP collector's looked-up addresses are used, and how long a failed lookup waits for
+/// the next one.
+const SYSLOG_ADDR_TTL: Duration = Duration::from_secs(60);
+const SYSLOG_ADDR_RETRY: Duration = Duration::from_secs(10);
+
+/// REQ: OBS-010 — a UDP collector's addresses. Looked up for every message, the name costs a query
+/// each, and where this node is the machine's resolver that query is itself an event to send, for
+/// ever. A lookup that fails keeps the addresses in use.
+#[derive(Default)]
+struct UdpCollector {
+    addrs: Vec<SocketAddr>,
+    next_lookup: Option<Instant>,
+    failed: String,
+    sock: Option<UdpSocket>,
+}
+
+impl UdpCollector {
+    fn send(&mut self, target: &str, msg: &str) -> Result<(), String> {
+        self.refresh(Instant::now(), || resolve_syslog_addrs(target));
+        if self.addrs.is_empty() {
+            return Err(self.failed.clone());
+        }
+        udp_send_any(&self.addrs, msg, &mut self.sock)
+    }
+
+    fn refresh(&mut self, now: Instant, lookup: impl FnOnce() -> Result<Vec<SocketAddr>, String>) {
+        if self.next_lookup.is_some_and(|t| now < t) {
+            return;
+        }
+        let wait = match lookup() {
+            Ok(a) => {
+                self.addrs = a;
+                SYSLOG_ADDR_TTL
+            }
+            Err(e) => {
+                self.failed = e;
+                SYSLOG_ADDR_RETRY
+            }
+        };
+        self.next_lookup = Some(now + wait);
+    }
 }
 
 /// Writes one framed message on the (re)connected stream. `tls_failed` is set when the failure
@@ -2378,6 +2416,8 @@ struct WebhookHttpClient {
     conn_task: Option<tokio::task::JoinHandle<()>>,
     proxied: Option<telltale_filter::fetch::Client>,
     secrets: SecretHeadersCache,
+    /// The status of the last [`Self::post`], if the collector answered.
+    status: Option<http::StatusCode>,
 }
 
 impl WebhookHttpClient {
@@ -2422,7 +2462,21 @@ impl WebhookHttpClient {
             conn_task: None,
             proxied,
             secrets: SecretHeadersCache::from_config(c),
+            status: None,
         })
+    }
+
+    /// REQ: OBS-010 — whether the collector refused the last batch for what it holds, so that sending
+    /// it again can't work. Not a wrong address, missing rights or too many requests (404, 401,
+    /// 403, 429…): those batches are good once the setup is.
+    fn refused_content(&self) -> bool {
+        self.status
+            .is_some_and(|s| matches!(s.as_u16(), 400 | 413 | 415 | 422))
+    }
+
+    /// Whether the last batch was refused for its size alone.
+    fn refused_size(&self) -> bool {
+        self.status == Some(http::StatusCode::PAYLOAD_TOO_LARGE)
     }
 
     fn drop_conn(&mut self) {
@@ -2510,6 +2564,7 @@ impl WebhookHttpClient {
         body: Bytes,
         content_encoding: Option<&'static str>,
     ) -> Result<(), String> {
+        self.status = None;
         if let Some(cache) = self.tls_cache.as_mut()
             && cache.refresh_if_rotated(false)
         {
@@ -2535,6 +2590,7 @@ impl WebhookHttpClient {
                 .request(req, MAX_HTTP_RESP_BYTES as u64)
                 .await
                 .map_err(|e| e.message)?;
+            self.status = Some(resp.status());
             if resp.status().is_success() {
                 return Ok(());
             }
@@ -2596,6 +2652,7 @@ impl WebhookHttpClient {
             match sender.send_request(req).await {
                 Ok(resp) => {
                     let status = resp.status();
+                    self.status = Some(status);
                     let close = resp
                         .headers()
                         .get(http::header::CONNECTION)
@@ -2831,6 +2888,10 @@ fn deliver_webhook_batch(
             }
             Err(e) => {
                 metrics.record_error(&e);
+                if client.refused_content() {
+                    warn!(sink = %c.name, error = %e, events = buf.len(), "event sink batch refused by the collector");
+                    break;
+                }
                 if attempt == 2 || shutdown.load(Ordering::Acquire) {
                     warn!(sink = %c.name, error = %e, events = buf.len(), "event sink batch failed");
                     break;
@@ -2842,6 +2903,9 @@ fn deliver_webhook_batch(
         }
     }
 
+    // A batch refused for its size goes again in smaller ones from the disk; one refused for what it
+    // holds would only hold back the others there.
+    let spill = spill.filter(|_| delivered || !client.refused_content() || client.refused_size());
     match (delivered, spill) {
         (true, Some(s)) => {
             count_batch_sent(metrics, buf);
@@ -2895,9 +2959,26 @@ fn replay(
     metrics: &SinkMetrics,
 ) {
     let ct = webhook_content_type(c.format);
+    let drop_events = |n: u64| {
+        if n > 0 {
+            metrics.dropped.fetch_add(n, Ordering::Relaxed);
+        }
+    };
+    let mut batch = batch;
     for _ in 0..20 {
-        let (events, next) = s.take(batch);
+        let Taken {
+            events,
+            unreadable,
+            next,
+        } = s.take(batch);
         if events.is_empty() {
+            // REQ: OBS-010 — nothing left, or only lines that can't be read (cut short by a full disk
+            // or a power cut).
+            if unreadable > 0 {
+                drop_events(unreadable);
+                s.commit(next);
+                continue;
+            }
             return;
         }
         let count = events.len() as u64;
@@ -2912,11 +2993,30 @@ fn replay(
         });
         if let Err(e) = res {
             metrics.record_error(&e);
-            return;
+            if client.refused_size() && events.len() > 1 {
+                batch = events.len() / 2;
+                continue;
+            }
+            if !client.refused_content() {
+                return;
+            }
+            // REQ: OBS-010 — it would be refused every time, and nothing behind it would ever go out.
+            warn!(sink = %c.name, error = %e, events = count, "events kept on disk were refused by the collector: dropped");
+            drop_events(count + unreadable);
+            s.commit(next);
+            continue;
         }
         metrics.record_sent(Some(SinkStream::Queries), count);
+        drop_events(unreadable);
         s.commit(next);
     }
+}
+
+/// What [`Spill::take`] read: the events, how many lines weren't one, and where the next read starts.
+struct Taken {
+    events: Vec<String>,
+    unreadable: u64,
+    next: u64,
 }
 
 /// REQ: OBS-010 (T9.11, T59.2) — a webhook sink's refused batches on disk with live byte tracking.
@@ -2996,32 +3096,43 @@ impl Spill {
         ok
     }
 
-    fn take(&self, limit: usize) -> (Vec<String>, u64) {
+    fn take(&self, limit: usize) -> Taken {
         use std::io::{BufRead as _, Seek as _};
         let start = self.offset();
+        let nothing = Taken {
+            events: Vec::new(),
+            unreadable: 0,
+            next: start,
+        };
         let Ok(mut file) = std::fs::File::open(&self.path) else {
-            return (Vec::new(), start);
+            return nothing;
         };
         if file.seek(std::io::SeekFrom::Start(start)).is_err() {
-            return (Vec::new(), start);
+            return nothing;
         }
         let mut reader = std::io::BufReader::new(file);
-        let (mut events, mut at) = (Vec::new(), start);
-        let mut line = String::new();
-        while events.len() < limit {
+        let mut out = nothing;
+        let mut line = Vec::new();
+        while out.events.len() < limit {
             line.clear();
-            match reader.read_line(&mut line) {
+            match reader.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    at += read as u64;
-                    let event = line.trim_end_matches('\n');
-                    if !event.is_empty() {
-                        events.push(event.to_owned());
+                    out.next += read as u64;
+                    let event = line.strip_suffix(b"\n").unwrap_or(&line);
+                    if event.is_empty() {
+                        continue;
+                    }
+                    match std::str::from_utf8(event) {
+                        Ok(e) if serde_json::from_str::<serde::de::IgnoredAny>(e).is_ok() => {
+                            out.events.push(e.to_owned());
+                        }
+                        _ => out.unreadable += 1,
                     }
                 }
             }
         }
-        (events, at)
+        out
     }
 
     fn commit(&self, next: u64) {
@@ -3936,22 +4047,146 @@ match = ["id:phone-1"]
         assert!(s.push(&(0..3).map(ev).collect::<Vec<_>>()));
         assert!(bytes.load(Ordering::Relaxed) > 0);
         assert!(s.push(&(3..5).map(ev).collect::<Vec<_>>()));
-        let (a, next) = s.take(2);
-        assert_eq!(a, vec![ev(0), ev(1)]);
-        assert_eq!(s.take(2).0, a);
-        s.commit(next);
-        let (b, next) = s.take(10);
-        assert_eq!(b, (2..5).map(ev).collect::<Vec<_>>());
-        s.commit(next);
+        let a = s.take(2);
+        assert_eq!(a.events, vec![ev(0), ev(1)]);
+        assert_eq!(s.take(2).events, a.events);
+        s.commit(a.next);
+        let b = s.take(10);
+        assert_eq!(b.events, (2..5).map(ev).collect::<Vec<_>>());
+        s.commit(b.next);
         assert!(!s.path.exists() && !s.pos.exists());
         assert_eq!(bytes.load(Ordering::Relaxed), 0);
-        let big = "x".repeat(300 * 1024);
+        let big = format!("\"{}\"", "x".repeat(300 * 1024));
         assert!(s.push(&[big.clone(), big.clone(), big.clone()]));
         assert!(!s.push(std::slice::from_ref(&big)), "over 1 MiB");
-        let (_, next) = s.take(2);
-        s.commit(next);
+        s.commit(s.take(2).next);
         assert!(s.push(std::slice::from_ref(&big)), "room after compaction");
-        assert_eq!(s.take(10).0.len(), 2);
+        assert_eq!(s.take(10).events.len(), 2);
+    }
+
+    /// REQ: OBS-010 — kept events a collector refuses for what they hold are dropped and counted, and
+    /// so are lines that can't be read; the ones behind them go out. A batch that is too large goes
+    /// in halves. An error of the setup (404) keeps them all.
+    #[test]
+    #[allow(clippy::many_single_char_names)]
+    fn obs_010_a_refused_batch_does_not_hold_back_the_spill() {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = Arc::new(AtomicU64::new(0));
+        let (seen_tx, seen) = std::sync::mpsc::channel::<String>();
+        let forced = Arc::clone(&status);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut t) = stream else { return };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                // The whole request: its head, then `content-length` bytes.
+                let body = loop {
+                    let n = t.read(&mut buf).unwrap_or(0);
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .filter_map(|l| l.split_once(": "))
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .map_or(0, |(_, v)| v.parse::<usize>().unwrap());
+                        if body.len() >= len {
+                            break body.to_owned();
+                        }
+                    }
+                    if n == 0 {
+                        break String::new();
+                    }
+                };
+                let code = match forced.load(Ordering::Relaxed) {
+                    0 if body.contains("bad") => 400,
+                    0 if body.lines().count() > 2 => 413,
+                    0 => 200,
+                    c => c,
+                };
+                if code == 200 {
+                    seen_tx.send(body).unwrap();
+                }
+                let _ = t.write_all(
+                    format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let c: SinkConfig = toml::from_str(&format!(
+            "name = \"hook\"\ntype = \"webhook\"\nurl = \"http://127.0.0.1:{port}/in\"\nspill_max_bytes = \"1MiB\"\n"
+        ))
+        .unwrap();
+        let metrics = SinkMetrics::new();
+        let s = Spill::new(
+            &c,
+            d.path().to_str().unwrap(),
+            Arc::clone(&metrics.spill_bytes),
+        )
+        .unwrap();
+        let ev = |x: &str| format!("{{\"n\":\"{x}\"}}");
+        assert!(s.push(&["a", "b", "c", "d"].map(ev)));
+        // Cut short, and not text at all.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&s.path)
+            .unwrap();
+        f.write_all(b"{\"n\":\"cu\n\xff\xfe\n").unwrap();
+        assert!(s.push(&["bad", "e"].map(ev)));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut client = WebhookHttpClient::new(&c, None).unwrap();
+        let mut go = |batch: usize| {
+            replay(&s, &c, &mut client, rt.handle(), "h", None, batch, &metrics);
+        };
+        status.store(404, Ordering::Relaxed);
+        go(4);
+        assert_eq!(s.offset(), 0, "kept: the address is wrong");
+        assert_eq!(metrics.dropped.load(Ordering::Relaxed), 0);
+        status.store(0, Ordering::Relaxed);
+        go(4);
+        let got: Vec<String> = seen.try_iter().collect();
+        let sent = |a: &str, b: &str| format!("{}\n{}\n", ev(a), ev(b));
+        assert_eq!(got, [sent("a", "b"), sent("c", "d")]);
+        assert!(!s.path.exists(), "nothing is left");
+        // Two unreadable lines, and the refused batch of `bad` and `e`.
+        assert_eq!(metrics.dropped.load(Ordering::Relaxed), 4);
+    }
+
+    /// REQ: OBS-010 — a UDP collector's name is looked up once a minute, not for every message, and a
+    /// failed lookup keeps the addresses in use.
+    #[test]
+    fn obs_010_a_udp_collector_is_looked_up_once_a_minute() {
+        let mut u = UdpCollector::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut lookups = 0;
+        let addr: SocketAddr = "192.0.2.1:514".parse().unwrap();
+        for n in 0..60 {
+            u.refresh(t0 + s(n), || {
+                lookups += 1;
+                Ok(vec![addr])
+            });
+        }
+        assert_eq!(lookups, 1);
+        for n in 60..70 {
+            u.refresh(t0 + s(n), || {
+                lookups += 1;
+                Err("no answer".into())
+            });
+        }
+        assert_eq!((lookups, u.addrs.as_slice()), (2, &[addr][..]));
+        u.refresh(t0 + s(70), || {
+            lookups += 1;
+            Ok(Vec::new())
+        });
+        assert_eq!(lookups, 3);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use telltale_api::auth::{
     loopback_is_trusted_proxy,
 };
 use telltale_config::{Cidr, Config, OidcConfig, UserRole};
+use telltale_store::qlog::retention::AgeHold;
 use telltale_store::state::State;
 use tracing::{error, info, warn};
 
@@ -462,18 +463,32 @@ fn trim_audit(auth: &Auth, days: u32) {
     }
 }
 
+/// When the newest audit entry was written.
+fn newest_audit(auth: &Auth) -> Option<u64> {
+    let page = auth.state().audit_page(None, 1, None, None).ok()?;
+    page.first().map(|e| e.ts)
+}
+
 /// Ends expired and idle sessions every hour.
 pub(crate) fn spawn_purge(auth: Arc<Auth>, audit_days: u32) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let newest = Arc::clone(&auth);
+        let newest = tokio::task::spawn_blocking(move || newest_audit(&newest))
+            .await
+            .ok()
+            .flatten();
+        let mut hold = AgeHold::new(now(), std::time::Instant::now(), newest);
         loop {
             tick.tick().await;
+            // REQ: API-006 (ADR-332) — after a clock step no entry is removed for its age for a day.
+            let keep_all = hold.held(now(), std::time::Instant::now());
             let a = Arc::clone(&auth);
             if let Ok(Err(p)) = tokio::task::spawn_blocking(move || a.purge_sessions(now())).await {
                 warn!("purging sessions: {}", p.detail);
             }
             // REQ: API-006 (review 06 q2) — audit retention.
-            if audit_days > 0 {
+            if audit_days > 0 && !keep_all {
                 let a = Arc::clone(&auth);
                 let _ = tokio::task::spawn_blocking(move || trim_audit(&a, audit_days)).await;
             }

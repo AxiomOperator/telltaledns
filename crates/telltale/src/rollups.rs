@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use telltale_config::Config;
+use telltale_store::qlog::retention::AgeHold;
 use telltale_store::rollup::{LatencyRow, Rollups, TopRow};
 use telltale_telemetry::agg::{HourSel, LatencyKey, Percentiles, Resolution, TopKind};
 use telltale_telemetry::{Path as AnswerPath, Proto, QTYPES};
@@ -72,6 +73,40 @@ pub(crate) fn spawn(
     spawn_with_interval(db, pipeline, privacy, Duration::from_secs(60))
 }
 
+/// The hold on deletion by age, from the newest minute the database has.
+async fn age_hold(db: &Arc<Rollups>) -> AgeHold {
+    let d = Arc::clone(db);
+    let newest = tokio::task::spawn_blocking(move || d.newest_minute()).await;
+    let newest = newest.ok().and_then(Result::ok).flatten();
+    AgeHold::new(now(), std::time::Instant::now(), newest)
+}
+
+/// Which minutes the writer has to store, and when it last applied the retention.
+struct Progress {
+    /// Minutes before this one were counted by an earlier process, or before a clock step: never
+    /// stored again from this process's partial view.
+    started: u64,
+    flushed_to: u64,
+    purged_at: u64,
+}
+
+impl Progress {
+    /// The complete minutes `[from, to)` to store at `t`.
+    ///
+    /// REQ: OBS-004 — a clock set back past what was stored starts again where it is now: the
+    /// writer would otherwise store nothing until the clock caught up, and lose those minutes.
+    fn window(&mut self, t: u64) -> (u64, u64) {
+        let to = t - t % 60;
+        if to < self.flushed_to {
+            self.flushed_to = to;
+            self.started = self.started.min(to);
+        }
+        self.purged_at = self.purged_at.min(t);
+        let from = self.flushed_to.saturating_sub(REFLUSH_S).max(self.started);
+        (from, to)
+    }
+}
+
 fn spawn_with_interval(
     db: Arc<Rollups>,
     pipeline: Arc<Pipeline>,
@@ -82,7 +117,13 @@ fn spawn_with_interval(
         // Minutes before this process started are already on disk (or lost); never replace
         // them with this process's partial view.
         let started_minute = now() - now() % 60;
-        let mut flushed_to = started_minute;
+        let mut progress = Progress {
+            started: started_minute,
+            flushed_to: started_minute,
+            purged_at: 0,
+        };
+        // REQ: OBS-004 (ADR-332) — nothing is removed for its age in the day after a clock step.
+        let mut hold = age_hold(&db).await;
         // The hour that closed before this process started was saved by the one before it:
         // the startup replay (T6.16) refills it in memory, but never rewrites it on disk.
         let mut extras_for: Option<u64> = Some((started_minute / 3600).saturating_sub(1) * 3600);
@@ -90,7 +131,6 @@ fn spawn_with_interval(
         // (it writes an hour's lists a minute after the hour closes): then that hour is
         // written once the replay is over, if nothing is stored for it.
         let mut backfill_for = extras_for;
-        let mut purged_at = 0u64;
         // REQ: OBS-041 — the newest 5-minute slot whose set of distinct clients the database has.
         let mut attached_to: Option<u64> = None;
         let mut tick = tokio::time::interval(period);
@@ -98,8 +138,8 @@ fn spawn_with_interval(
         loop {
             tick.tick().await;
             let t = now();
-            let done_to = t - t % 60; // minutes before this one are complete
-            let from = flushed_to.saturating_sub(REFLUSH_S).max(started_minute);
+            let (from, done_to) = progress.window(t);
+            let keep_all = hold.held(t, std::time::Instant::now());
             let live_privacy = pipeline.telemetry.privacy();
             let (rows, extras, backfill, sets) = {
                 let agg = pipeline.telemetry.aggregates();
@@ -144,7 +184,7 @@ fn spawn_with_interval(
                 (rows, extras, backfill, sets)
             };
             let d = Arc::clone(&db);
-            let purge = t.saturating_sub(purged_at) >= 3600;
+            let purge = !keep_all && t.saturating_sub(progress.purged_at) >= 3600;
             let purge_sets = live_privacy >= 2;
             let result = tokio::task::spawn_blocking(move || {
                 flush(
@@ -163,7 +203,7 @@ fn spawn_with_interval(
             crate::rollup_errors::global().flushed(matches!(result, Ok(Ok(_))));
             match result {
                 Ok(Ok(done)) => {
-                    flushed_to = done_to;
+                    progress.flushed_to = done_to;
                     // REQ: OBS-041 — the sets are optional: what became of them is counted and said,
                     // and never fails the flush.
                     attached_to = note_sets(
@@ -179,7 +219,7 @@ fn spawn_with_interval(
                         extras_for = done.extras_hour;
                     }
                     if purge {
-                        purged_at = t;
+                        progress.purged_at = t;
                         if done.removed > 0 {
                             info!(rows = done.removed, "rollups: retention removed old rows");
                         }
@@ -888,6 +928,28 @@ mod tests {
         )
         .unwrap();
         (dir, db, done)
+    }
+
+    /// REQ: OBS-004 — after the clock is set back the writer stores the minutes from where it is now,
+    /// not only once it has caught up, and applies the retention again within an hour.
+    #[test]
+    fn obs_004_a_clock_set_back_does_not_stop_the_minutes() {
+        let mut p = Progress {
+            started: H0,
+            flushed_to: H0,
+            purged_at: 0,
+        };
+        assert_eq!(p.window(H0 + 7200), (H0, H0 + 7200));
+        (p.flushed_to, p.purged_at) = (H0 + 7200, H0 + 7200);
+        assert_eq!(p.window(H0 + 7265), (H0 + 7200 - REFLUSH_S, H0 + 7260));
+        // Three hours back, to before this process started.
+        let back = H0 + 7200 - 3 * 3600;
+        assert_eq!(p.window(back), (back, back), "none of an earlier process's");
+        assert_eq!(p.purged_at, back);
+        p.flushed_to = back;
+        assert_eq!(p.window(back + 60), (back, back + 60));
+        p.flushed_to = back + 60;
+        assert_eq!(p.window(back + 600), (back, back + 600));
     }
 
     /// REQ: OBS-041 (AGENTS rule 5) — the table of sets fails: the flush writes its minutes, the

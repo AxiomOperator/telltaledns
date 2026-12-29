@@ -7496,3 +7496,17 @@ REQ: DNS-006, DNS-009, UPS-007.
 **Consequences:** while an upstream refuses connections, queries that arrive together fail together with the one attempt. An HTTP or SOCKS5 proxy still gets the hostname and picks the address itself. The addresses are the lookup's, IPv4 first.
 
 REQ: UPS-001, UPS-008, UPS-009, NFR-004.
+
+## ADR-332 — Nothing is deleted for its age in the day after a clock jump (Proposed)
+
+**Context:** OBS-003, OBS-004, API-006, ADR-299. The query log, the statistics and the audit log are kept for a number of days by the wall clock. A clock that jumps years ahead (a flat RTC battery, a wrong manual setting, a resumed VM) makes all of it look expired, and it was deleted within the hour. Putting the clock right doesn't bring it back.
+
+**Decision:** deletion by age waits until the wall clock has run for 24 hours without a step of an hour or more against the monotonic clock. It also waits for the first 24 hours after a start that finds its newest record more than 24 hours old: the clock may have moved while the node was off. This holds for the node's own query log, `rollups.db` and the audit log, each by itself. `retention_bytes` and the disk limits don't wait. Shipped query logs keep the rule of ADR-299 (only the pass that sees the step is careful).
+
+**Alternatives:**
+- *Measure age from the newest record:* one record written under the wrong clock is enough to expire the rest.
+- *Wait for a time source to confirm the clock:* a resolver has none it can rely on, and many networks block NTP.
+
+**Consequences:** records can outlive `retention_days` by a day after a jump or a long stop, and longer on a machine that is suspended every day (a resume counts as a step). A clock that stays wrong for more than a day still expires them. For the owner: shipped logs could follow the same rule by amending ADR-299.
+
+REQ: OBS-003, OBS-004, API-006.

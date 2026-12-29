@@ -611,3 +611,26 @@ fn clu_007_a_sender_directory_with_only_the_site_marker_goes_with_its_last_part(
     assert_eq!(std::fs::read(live.join(SITE_MARKER)).unwrap(), b"r");
     assert_eq!(std::fs::read(stuck.join(SITE_MARKER)).unwrap(), b"r");
 }
+
+/// REQ: OBS-003, API-006 (ADR-332) — deletion by age waits for a day after a step of the wall clock,
+/// and after a start that finds nothing newer than a day; a steady clock never makes it wait.
+#[test]
+fn obs_003_deletion_by_age_waits_after_a_clock_step() {
+    let (wall, t0) = (2_000_000_000u64, std::time::Instant::now());
+    let h = std::time::Duration::from_hours;
+    let mut steady = retention::AgeHold::new(wall, t0, Some(wall - 7200));
+    for n in 0..50 {
+        assert!(!steady.held(wall + n * 3600, t0 + h(n)));
+    }
+    let jump = 10 * 365 * 86_400;
+    let mut stepped = retention::AgeHold::new(wall, t0, None);
+    assert!(!stepped.held(wall + 3600, t0 + h(1)));
+    for n in 2..26 {
+        assert!(stepped.held(wall + jump + n * 3600, t0 + h(n)), "{n} h");
+    }
+    assert!(!stepped.held(wall + jump + 26 * 3600, t0 + h(26)));
+    // The step came before the start.
+    let mut late = retention::AgeHold::new(wall + jump, t0, Some(wall));
+    assert!(late.held(wall + jump, t0));
+    assert!(!late.held(wall + jump + 24 * 3600, t0 + h(24)));
+}

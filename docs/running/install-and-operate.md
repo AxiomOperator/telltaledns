@@ -253,7 +253,7 @@ Admins can also download one in the web UI after signing in (**Settings → Back
 - users (password hashes, two-factor secrets) and API tokens;
 - devices, names, and forwarded domains made in the UI;
 - the audit log, statistics history, and anomaly baselines;
-- the query log, with `--include-qlog`.
+- the query log, with `--include-qlog`. A restore reads at most 65,536 files and 64 GiB; a backup that would hold more isn't made, and says so.
 
 **Left out:**
 - sign-in sessions (everyone signs in again);

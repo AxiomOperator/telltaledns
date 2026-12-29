@@ -1225,3 +1225,40 @@ fn obs_001_the_log_keeps_the_transport_address_the_analytics_get_the_key() {
         "{tops:?}"
     );
 }
+
+/// REQ: OBS-004 — after the clock is set back by years, queries count again in the minutes and in the
+/// hour's lists; a few minutes back keep the hour's lists.
+#[test]
+fn obs_004_counting_goes_on_after_the_clock_is_set_back() {
+    let t0 = 1_791_072_000u64; // an hour boundary
+    let a = ipv4(192, 168, 1, 20);
+    let ask = |agg: &mut Aggregates, ts: u64, name: &str| {
+        agg.record(&Record::Query(
+            query(ts * 1_000_000, a, Status::Cached, 80),
+            crate::event::Name::from_wire(&wire(name)),
+        ));
+    };
+    let tops = |agg: &Aggregates| -> Vec<String> {
+        agg.top_names(TopKind::Domains, HourSel::Current, 5)
+            .into_iter()
+            .map(|t| t.key)
+            .collect()
+    };
+    let mut agg = Aggregates::new();
+    // Every minute of the ring filled by a clock ten years ahead.
+    let ahead = t0 + 10 * 365 * 86_400;
+    for m in 0..crate::agg::MINUTES as u64 {
+        ask(&mut agg, ahead + m * 60, "early.example");
+    }
+    agg.hours_clock_step(t0 + 1800);
+    ask(&mut agg, t0 + 1800, "now.example");
+    let minutes = agg.series(Resolution::Minute, t0, t0 + 3600);
+    assert_eq!(minutes.len(), 1);
+    assert_eq!(minutes[0].1.total, 1);
+    assert_eq!(tops(&agg), ["now.example"]);
+    assert_eq!(agg.latest_s, t0 + 1800);
+    // Two minutes back, across the hour.
+    ask(&mut agg, t0 + 3660, "next.example");
+    agg.hours_clock_step(t0 + 3540);
+    assert_eq!(tops(&agg), ["next.example"]);
+}

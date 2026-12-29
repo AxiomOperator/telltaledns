@@ -288,6 +288,8 @@ fn api_007_backup_header_size_field_never_overflows() {
     let writer = || TarWriter {
         out: Vec::new(),
         entries: Vec::new(),
+        size: 0,
+        limits: (MAX_ARCHIVE_ENTRIES, u64::MAX),
     };
     for name in names {
         for size in [

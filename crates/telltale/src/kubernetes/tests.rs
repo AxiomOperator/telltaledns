@@ -1627,6 +1627,20 @@ fn dns_023_the_names_are_shed_before_the_workloads() {
     assert!(back.names.is_none(), "the names were shed");
     assert_eq!(back.workloads.len(), n, "the workloads were kept");
     assert!(src.pipeline.kube.state().last_error.is_some());
+    // REQ: FLT-017, CLU-009 — too large even so: compressed, names and all, and read back.
+    let mut large = w.clone();
+    large.workloads.extend(w.workloads.iter().cloned());
+    let body = body_of(&src, large.clone()).unwrap();
+    assert!(body.len() <= MAX_BODY && body.starts_with(&ZSTD_MAGIC));
+    let back: Wire = serde_json::from_slice(&unpacked(&body).unwrap()).unwrap();
+    assert_eq!(back.workloads.len(), 2 * n);
+    assert!(back.names.is_some());
+    let peer = names_node("big.example");
+    assert_eq!(receive(&peer, &body).unwrap(), b"ok");
+    // A small body that unpacks to more than any table is refused, not read into memory.
+    let bomb = zstd::bulk::compress(&vec![b' '; 40 << 20], 3).unwrap();
+    assert!(bomb.len() < MAX_BODY);
+    assert!(unpacked(&bomb).is_err());
     // A table that fits keeps its names.
     w.workloads.truncate(10);
     let back: Wire = serde_json::from_slice(&body_of(&src, w).unwrap()).unwrap();

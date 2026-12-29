@@ -107,11 +107,19 @@ fn header(name: &str, size: u64, typeflag: u8) -> io::Result<[u8; 512]> {
 struct TarWriter<W: Write> {
     out: W,
     entries: Vec<Entry>,
+    /// Bytes of the tar stream so far.
+    size: u64,
+    /// Most entries and bytes: what a restore reads.
+    limits: (usize, u64),
 }
+
+/// REQ: API-007 — a backup is only worth making if it can be restored.
+const TOO_LARGE: &str = "this is more than a restore reads (65,536 files or 64 GiB): make the backup without --include-qlog and copy the folders `qlog` and `qlog-nodes` of the data directory separately, or lower `retention_days` first";
 
 impl<W: Write> TarWriter<W> {
     fn pad(&mut self, size: u64) -> io::Result<()> {
         let rem = (size % 512) as usize;
+        self.size += size.next_multiple_of(512);
         if rem != 0 {
             self.out.write_all(&[0u8; 512][..512 - rem])?;
         }
@@ -121,7 +129,14 @@ impl<W: Write> TarWriter<W> {
     fn head(&mut self, name: &str, size: u64) -> io::Result<()> {
         // REQ: API-007 — made first, so an entry whose size doesn't fit writes nothing.
         let h = header(name, size, b'0')?;
+        // Its header, its long name (two blocks and the name), and the archive's end.
+        let more = 512 + 1024 + (name.len() as u64 + 1).next_multiple_of(512) + 1024;
+        if self.size.saturating_add(size.next_multiple_of(512)) + more > self.limits.1 {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, TOO_LARGE));
+        }
+        self.size += 512;
         if name.len() > 99 {
+            self.size += 512;
             // GNU long name: a 'L' entry whose data is the name.
             let mut long = name.as_bytes().to_vec();
             long.push(0);
@@ -138,6 +153,9 @@ impl<W: Write> TarWriter<W> {
     fn file(&mut self, name: &str, src: &Path) -> io::Result<()> {
         let mut f = File::open(src)?;
         let size = f.metadata()?.len();
+        if self.entries.len() >= self.limits.0 {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, TOO_LARGE));
+        }
         self.head(name, size)?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; 64 * 1024];
@@ -280,9 +298,17 @@ pub(crate) fn create(
     let stage = data.join(format!(".backup-{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
-    let result = write_archive(files, cfg, &data, &stage, include_qlog, out);
+    let limits = (MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES);
+    let result = write_archive(files, cfg, &data, &stage, include_qlog, out, limits);
     let _ = fs::remove_dir_all(&stage);
+    if result.is_err() {
+        let _ = fs::remove_file(partial(out));
+    }
     result
+}
+
+fn partial(out: &Path) -> PathBuf {
+    out.with_extension("ttbk.partial")
 }
 
 fn write_archive(
@@ -292,8 +318,9 @@ fn write_archive(
     stage: &Path,
     include_qlog: bool,
     out: &Path,
+    limits: (usize, u64),
 ) -> Result<Created, String> {
-    let tmp = out.with_extension("ttbk.partial");
+    let tmp = partial(out);
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -306,6 +333,8 @@ fn write_archive(
     let mut tar = TarWriter {
         out: enc,
         entries: Vec::new(),
+        size: 0,
+        limits,
     };
     let err = |e: io::Error| e.to_string();
 
@@ -370,6 +399,9 @@ fn write_archive(
         entries: tar.entries.clone(),
     };
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    if json.len() as u64 > MAX_MANIFEST {
+        return Err(TOO_LARGE.into());
+    }
     tar.bytes("manifest.json", &json).map_err(err)?;
     let entries = tar.entries.len();
     let enc = tar.finish().map_err(err)?;
@@ -894,6 +926,8 @@ mod security_tests {
         let mut tar = TarWriter {
             out: enc,
             entries: Vec::new(),
+            size: 0,
+            limits: (MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES),
         };
         for (name, data) in files {
             tar.head(name, data.len() as u64).unwrap();
@@ -937,6 +971,8 @@ mod security_tests {
         let mut tar = TarWriter {
             out: Vec::new(),
             entries: Vec::new(),
+            size: 0,
+            limits: (MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES),
         };
         add_qlog_file(&mut tar, "data/qlog/gone.seg", &tmp.path().join("gone.seg")).unwrap();
         assert!(
@@ -1034,5 +1070,36 @@ mod security_tests {
         let err =
             read_archive_with_limits(&trailing, 10, 1 << 20, 4096, |_, _| Ok(())).unwrap_err();
         assert!(err.contains("trailing data"), "{err}");
+    }
+
+    /// REQ: API-007 — a backup that a restore would refuse isn't made: it says so, and leaves no
+    /// file. At the limit it is made, and read back.
+    #[test]
+    fn api_007_a_backup_too_large_to_restore_is_not_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let day = data.join("qlog/2026/12/01");
+        fs::create_dir_all(&day).unwrap();
+        for n in 0..5 {
+            fs::write(day.join(format!("0{n}-0-0.seg")), vec![7u8; 700 * n]).unwrap();
+        }
+        let mut cfg = telltale_config::Config::default();
+        cfg.node.data_dir = telltale_config::SafeString::new(data.to_str().unwrap()).unwrap();
+        let out = tmp.path().join("b.ttbk");
+        let stage = tmp.path().join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let make = |limits| write_archive(&[], &cfg, &data, &stage, true, &out, limits);
+        for limits in [(4, u64::MAX), (100, 9_000)] {
+            let e = make(limits).unwrap_err();
+            assert!(e.contains("more than a restore reads"), "{e}");
+            assert!(!out.exists());
+        }
+        // The smallest byte limit the writer accepts is one the reader accepts too.
+        let least = (9_000..40_000)
+            .step_by(512)
+            .find(|b| make((5, *b)).is_ok())
+            .unwrap();
+        let m = read_archive_with_limits(&out, 5, least, MAX_TRAILING_BYTES, |_, _| Ok(()));
+        assert_eq!(m.unwrap().entries.len(), 5);
     }
 }

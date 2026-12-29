@@ -465,7 +465,12 @@ struct Writer {
 fn writer_loop(s: &Settings, stats: &Stats, rx: &Receiver<Msg>) {
     let mut w = Writer::default();
     let mut last_retention = Instant::now();
-    run_retention(s, stats, None);
+    // REQ: OBS-003 (ADR-332) — the newest segment says whether the clock moved while this was off.
+    let newest_s = super::list_segments(&s.dir)
+        .ok()
+        .and_then(|v| v.iter().map(|(id, _)| (id.hour + 1) * 3600).max());
+    let mut hold = retention::AgeHold::new(wall_s(), last_retention, newest_s);
+    run_retention(s, stats, None, &mut hold, wall_s());
     loop {
         match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(Msg::Block(b)) => w.block(s, stats, &b),
@@ -477,7 +482,8 @@ fn writer_loop(s: &Settings, stats: &Stats, rx: &Receiver<Msg>) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         if last_retention.elapsed() >= Duration::from_secs(600) {
-            run_retention(s, stats, w.open.as_ref().map(|o| o.path.as_path()));
+            let current = w.open.as_ref().map(|o| o.path.as_path());
+            run_retention(s, stats, current, &mut hold, wall_s());
             last_retention = Instant::now();
         }
     }
@@ -497,17 +503,26 @@ fn note_error(stats: &Stats, e: &io::Error) {
         .unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
 }
 
-fn run_retention(s: &Settings, stats: &Stats, current: Option<&Path>) {
-    let now_hour = std::time::SystemTime::now()
+fn wall_s() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() / 3600);
-    match retention::enforce(
-        &s.dir,
-        now_hour,
-        s.retention_days,
-        s.retention_bytes,
-        current,
-    ) {
+        .map_or(0, |d| d.as_secs())
+}
+
+fn run_retention(
+    s: &Settings,
+    stats: &Stats,
+    current: Option<&Path>,
+    hold: &mut retention::AgeHold,
+    wall_s: u64,
+) {
+    // REQ: OBS-003 (ADR-332) — after a clock step nothing is removed for its age for a day.
+    let days = if hold.held(wall_s, Instant::now()) {
+        u32::MAX
+    } else {
+        s.retention_days
+    };
+    match retention::enforce(&s.dir, wall_s / 3600, days, s.retention_bytes, current) {
         Ok(n) => {
             stats
                 .segments_removed

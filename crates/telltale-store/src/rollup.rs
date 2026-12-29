@@ -1091,6 +1091,14 @@ impl Rollups {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
+    /// The start of the newest minute held.
+    pub fn newest_minute(&self) -> Result<Option<u64>> {
+        let newest: Option<i64> =
+            self.conn()
+                .query_row("SELECT MAX(start) FROM rollup_minute", [], |r| r.get(0))?;
+        Ok(newest.and_then(|n| u64::try_from(n).ok()))
+    }
+
     /// REQ: OBS-041 (ADR-227) — removes every stored client set (`DELETE FROM client_set`) when
     /// the live query-log privacy level is 2 or above. When rows are actually deleted, enables
     /// `PRAGMA secure_delete = ON` around the delete so freed SQLite pages are overwritten with

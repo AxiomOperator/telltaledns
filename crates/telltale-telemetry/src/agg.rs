@@ -485,6 +485,17 @@ impl Series {
         Some(&mut slot.1)
     }
 
+    /// REQ: OBS-004 — the clock was set back to `now_s`: buckets a whole ring ahead of it would
+    /// refuse the events that now belong in their place.
+    fn clock_step(&mut self, now_s: u64) {
+        let ahead = now_s.saturating_add(self.width_s * self.slots.len() as u64);
+        for slot in &mut self.slots {
+            if slot.0 != u64::MAX && slot.0 > ahead - self.width_s {
+                *slot = (u64::MAX, Counts::default());
+            }
+        }
+    }
+
     /// Buckets with start in `[from_s, to_s)`, oldest first.
     fn range(&self, from_s: u64, to_s: u64) -> Vec<(u64, Counts)> {
         let mut v: Vec<(u64, Counts)> = self
@@ -1069,6 +1080,20 @@ impl Aggregates {
     /// slot it is in may be missing the clients stamped before the step, so it closes `partial`.
     pub fn client_slots_clock_step(&mut self, now_s: u64) {
         self.clients.mark_partial(now_s / crate::last_hour::SLOT_S);
+    }
+
+    /// REQ: OBS-004 — the hub followed a step of the wall clock and the clock is at `now_s`. After a
+    /// step back the hour being counted is ahead of the clock and would take nothing until the clock
+    /// reached it: counting starts again in the clock's hour. (A few minutes are waited out: the
+    /// hour's lists are worth more.)
+    pub fn hours_clock_step(&mut self, now_s: u64) {
+        self.seconds.clock_step(now_s);
+        self.minutes.clock_step(now_s);
+        self.latest_s = self.latest_s.min(now_s);
+        if self.current.index * 3600 > now_s + 600 {
+            self.current = Hour::new(now_s / 3600);
+            self.previous = None;
+        }
     }
 
     /// REQ: OBS-046 (ADR-300) — the hub followed a step of the wall clock and the clock is at
