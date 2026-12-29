@@ -422,6 +422,58 @@ test('ups_011 an upstream that is edited shows its default-on settings ticked, a
   expect(body.recursive?.qname_minimization).toBeUndefined();
 });
 
+// REQ: API-002, DNS-011, DNS-019, FLT-016 — the server leaves these out of the entry while they are on: a form that
+// showed them off would turn them off with any other change.
+for (const [kind, path, label, key, definition] of [
+  ['clients_settings', '/clients?tab=discovered', 'Recognize devices by router MAC addresses', 'router_macs', { mdns: false, neighbor_table: true }],
+  ['special', '/settings?tab=queries', 'Answer resolver.arpa locally (RFC 9462)', 'resolver_arpa', { block_firefox_canary: true, private_ptr_nxdomain: true, localhost: true, refuse_chaos: true }],
+  ['dnssec', '/settings?tab=queries', 'Parallel validation prefetch', 'prefetch', { mode: 'validate', negative_trust_anchors: [], aggressive_nsec: true }],
+] as const) {
+  test(`api_002 ${key} is shown on while the server leaves it out, and a save does not turn it off`, async ({ page }) => {
+    await source(page, { authority: null });
+    await page.addInitScript(() => localStorage.setItem('telltale.mode.admin', 'advanced'));
+    await page.route('**/api/v1/config/entries?**', (r) => (new URL(r.request().url()).searchParams.get('kind') === kind ? r.fulfill({ json: { items: [{ kind, name: kind, source: 'file', definition, credentials: null }] } }) : r.fallback()));
+    const sent = await capture(page, `**/api/v1/${kind.replace('_', '-')}/*`, accepted);
+    await signIn(page);
+    await page.goto(`/#${path}`);
+    await page.getByTestId(`editor-${kind}`).getByRole('button', { name: 'Edit', exact: true }).click();
+    const drawer = page.getByRole('dialog');
+    const box = drawer.getByRole('switch', { name: label, exact: true });
+    await expect(box).toBeChecked();
+    await drawer.getByRole('button', { name: 'Check', exact: true }).click();
+    await drawer.getByRole('button', { name: 'Apply', exact: true }).click();
+    await expect.poll(() => sent.length).toBe(2);
+    expect((sent[1].body as Record<string, unknown>)[key]).toBeUndefined();
+    // Turned off on purpose, it is sent as off.
+    await page.reload();
+    await page.getByTestId(`editor-${kind}`).getByRole('button', { name: 'Edit', exact: true }).click();
+    await box.click();
+    await drawer.getByRole('button', { name: 'Check', exact: true }).click();
+    await expect.poll(() => sent.length).toBe(3);
+    expect((sent[2].body as Record<string, unknown>)[key]).toBe(false);
+  });
+}
+
+test('api_002 every setting the server leaves out while it is on is a default-on field of its form', () => {
+  const schema = readFileSync(resolve(UI, '../crates/telltale-config/src/schema.rs'), 'utf8');
+  const omitted = [...schema.matchAll(/skip_serializing_if = "(?:is_true|is_default_\w+)"(?:(?!\bpub )[^;{}])*\bpub (\w+): bool,/g)].map((m) => m[1]);
+  // The form of each: a setting that is new here needs `defaultTrue` in its form, and a line in this table.
+  const forms: Record<string, string> = {
+    enabled: 'lib/components/LogShippingSinks.svelte',
+    loop_tag: 'pages/Upstreams.svelte',
+    prefetch: 'pages/Settings.svelte',
+    resolver_arpa: 'pages/Settings.svelte',
+    router_macs: 'pages/Clients.svelte',
+  };
+  expect([...omitted].sort()).toEqual(Object.keys(forms));
+  for (const [key, file] of Object.entries(forms)) {
+    const text = readFileSync(join(UI, 'src', file), 'utf8');
+    const field = text.split('\n').filter((l) => l.includes(`key: '${key}'`) || l.includes(`F('${key}'`));
+    expect(field, `${key} in ${file}`).toHaveLength(1);
+    expect(field[0], `${key} in ${file}`).toContain('defaultTrue: true');
+  }
+});
+
 // ---- an operator's Settings
 
 test('api_002 an operator\'s Settings draws no editor for the kinds only an administrator reads, and DNSSEC is read-only', async ({ page }) => {

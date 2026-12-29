@@ -202,14 +202,14 @@
     { key: 'negative_trust_anchors', label: t('Negative trust anchors'), type: 'lines', placeholder: 'home.arpa',
       help: t('Domains skipped by DNSSEC validation (one per line).') },
     { key: 'aggressive_nsec', label: t('Aggressive NSEC (RFC 8198)'), type: 'bool', initial: true },
-    { key: 'prefetch', label: t('Parallel validation prefetch'), type: 'bool', initial: true, advanced: true },
+    { key: 'prefetch', label: t('Parallel validation prefetch'), type: 'bool', initial: true, defaultTrue: true, advanced: true },
   ];
   const specialFields: Field[] = [
     { key: 'block_firefox_canary', label: t('Block Firefox DoH canary (use-application-dns.net)'), type: 'bool', initial: true },
     { key: 'private_ptr_nxdomain', label: t('Answer private PTR lookups with NXDOMAIN'), type: 'bool', initial: true },
     { key: 'localhost', label: t('Answer localhost locally'), type: 'bool', initial: true },
     { key: 'refuse_chaos', label: t('Refuse CHAOS queries (version.bind)'), type: 'bool', initial: true },
-    { key: 'resolver_arpa', label: t('Answer resolver.arpa locally (RFC 9462)'), type: 'bool', initial: true },
+    { key: 'resolver_arpa', label: t('Answer resolver.arpa locally (RFC 9462)'), type: 'bool', initial: true, defaultTrue: true },
   ];
   const sloFields: Field[] = [
     { key: 'enabled', label: t('Track SLO error budgets'), type: 'bool', initial: true },

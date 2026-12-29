@@ -140,7 +140,7 @@
     { key: 'max_clients', label: t('Max tracked devices'), type: 'number', placeholder: '1024', advanced: true },
   ];
   const clientsSettingsFields: Field[] = [
-    { key: 'router_macs', label: t('Recognize devices by router MAC addresses'), type: 'bool', initial: true },
+    { key: 'router_macs', label: t('Recognize devices by router MAC addresses'), type: 'bool', initial: true, defaultTrue: true },
     { key: 'dhcp_push_sources', label: t('Trusted DHCP push sources (MAC identity)'), type: 'lines', placeholder: 'router-1',
       help: t('Names of DHCP lease push sources whose MAC addresses may identify devices (at most 8).') },
     { key: 'mdns', label: t('Listen for mDNS (.local) names'), type: 'bool',

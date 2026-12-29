@@ -62,7 +62,8 @@ const DEFINITION: Record<string, Record<string, unknown>> = {
   updates: { check: true },
   probe: { enabled: true, interval_secs: 30, cert_warn_days: 14 },
   drill: { schedule: 'off', nodes: [], for_secs: 30, hour: 3, mode: 'drop' },
-  clients_settings: { router_macs: true, mdns: false },
+  // As the server answers: `router_macs` is left out while it is on (so are `special`'s `resolver_arpa` and `dnssec`'s `prefetch`).
+  clients_settings: { mdns: false },
   filter_settings: { refresh_secs: 86400, max_list_bytes: '64MiB', max_regexes: 1000 },
   kubernetes_settings: { default_group: '', namespaces: [], exclude_namespaces: [] },
 };
