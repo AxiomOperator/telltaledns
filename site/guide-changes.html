@@ -229,7 +229,7 @@ telltale ctl maintenance end --node pi</code></pre>
   <h2>Changes made by AI agents</h2>
   <p>An <a href="agents.html">AI agent</a> doesn't change settings directly. A <code>plan_*</code> tool runs the same dry run as <code>?dryRun=true</code> and keeps the answer as a plan for 10 minutes. The agent gets a preview: before and after, how many recent queries it affects, and any warnings.</p>
   <ol class="steps">
-    <li class="step"><b>Require approval.</b> With <code>[agents] require_approval = true</code>, every plan waits for a person.</li>
+    <li class="step"><b>Require approval.</b> With <code>[agents] require_approval = true</code>, every plan waits for a person, and an agent can't change anything without a plan.</li>
     <li class="step"><b>Review it.</b> The header shows <b>N agent changes to review</b>. Approve or reject each on the <b>Agent changes</b> page (or <code>POST /api/v1/plans/{id}/approve</code> and <code>/reject</code>). Agent tokens can't approve anything, their own plans included.</li>
     <li class="step"><b>It's applied as planned.</b> If the configuration changed since the plan was made, the plan is stale and nothing happens; the agent plans again.</li>
   </ol>

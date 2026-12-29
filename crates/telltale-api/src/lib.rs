@@ -881,13 +881,16 @@ pub trait Backend: Send + Sync + 'static {
     /// (`POST /api/v1/simulate`).
     /// REQ: OBS-024 (ADR-180) — `by_admin`: the caller is an administrator; anyone else's
     /// candidate names no local file, program or socket the configuration in effect doesn't.
+    /// REQ: OBS-024 (ADR-342) — `may_fetch`: the caller may have this node download a list from an
+    /// address the configuration in effect doesn't have.
     fn simulate(
         &self,
         config: serde_json::Value,
         opts: SimulateOpts,
         by_admin: bool,
+        may_fetch: bool,
     ) -> BoxFuture<Result<model::Simulation, Problem>> {
-        let _ = (config, opts, by_admin);
+        let _ = (config, opts, by_admin, may_fetch);
         Box::pin(async {
             Err(Problem::unavailable(
                 "simulation isn't available on this node",

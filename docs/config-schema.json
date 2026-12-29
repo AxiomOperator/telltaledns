@@ -574,7 +574,7 @@
           "minimum": 0
         },
         "require_approval": {
-          "description": "REQ: AGT-007 — agents' planned changes wait for an operator's approval (\"Agent\nchanges\" in the web UI) before `apply_plan` succeeds.",
+          "description": "REQ: AGT-007 — agents' planned changes wait for an operator's approval (\"Agent\nchanges\" in the web UI) before `apply_plan` succeeds, and a change an agent sends to the REST\nAPI without a plan is refused (ADR-341).",
           "type": "boolean",
           "default": false
         }

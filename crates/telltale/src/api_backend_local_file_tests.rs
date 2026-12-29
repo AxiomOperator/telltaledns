@@ -585,6 +585,48 @@ async fn simulate(
     .await
 }
 
+/// REQ: OBS-024, FLT-004 (ADR-342) — a simulation that would download a list from an address the
+/// configuration in effect doesn't have needs the operator role (an agent: the scope for lists). Anyone
+/// else is refused before any request is made, alike whether something is there. The configuration's own
+/// addresses, and inline rules, aren't affected.
+#[test]
+fn obs_024_a_simulation_below_operator_names_no_new_list_address() {
+    holding_the_slot(async {
+        let n = Node::new(telltale_config::Config::default());
+        let server = Catcher::new(b"a.example\n".to_vec(), true);
+        let own = format!("{}/own.txt", server.url);
+        configure(
+            &n,
+            toml::from_str(&format!("[[list]]\nname = \"own\"\nurl = \"{own}\"\n")).unwrap(),
+        );
+        let list = |url: &str| serde_json::json!({ "list": [{ "name": "new", "url": url }] });
+        let there = list(&format!("{}/new.txt", server.url));
+        let (s, v) = simulate(&n, &n.viewer, there.clone()).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(
+            v["detail"].as_str().unwrap().contains("operator role"),
+            "{v}"
+        );
+        // Nothing listens on port 9.
+        let (_, nothing) = simulate(&n, &n.viewer, list("http://127.0.0.1:9/new.txt")).await;
+        assert_eq!(v, nothing, "the same whether something is there");
+        assert_eq!(server.saw(), Vec::<String>::new(), "no request was made");
+        for allowed in [
+            list(&own),
+            serde_json::json!({ "list": [{ "name": "new", "rules": ["||x.example^"] }] }),
+        ] {
+            let (s, v) = simulate(&n, &n.viewer, allowed).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        }
+        for creds in [&n.operator, &n.admin] {
+            let before = server.saw().len();
+            let (s, v) = simulate(&n, creds, there.clone()).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            assert_eq!(server.saw().len(), before + 1, "it was downloaded");
+        }
+    });
+}
+
 /// REQ: OBS-024 (ADR-180) — a simulation run by a caller below admin names no local file,
 /// program or socket that the configuration in effect doesn't already name: a candidate with a
 /// new zone file, hosts file, list file, upstream TLS file or plugin upstream is refused before
@@ -766,7 +808,7 @@ async fn keeps_this_nodes_download_rules() {
     let loose = serde_json::json!({
         "allow_link_local_urls": true, "max_list_bytes": "64MiB", "fetch_timeout_secs": 5,
     });
-    for (who, creds) in [("viewer", &n.viewer), ("admin", &n.admin)] {
+    for (who, creds) in [("operator", &n.operator), ("admin", &n.admin)] {
         for (what, candidate, refusal) in [
             (
                 "a link-local address",
@@ -960,7 +1002,7 @@ fn obs_024_a_simulation_fetches_within_this_nodes_budget() {
                 "4KiB",
             ),
         ];
-        for (who, creds) in [("viewer", &n.viewer), ("admin", &n.admin)] {
+        for (who, creds) in [("operator", &n.operator), ("admin", &n.admin)] {
             for (what, candidate, limit) in &over {
                 let (s, v) = simulate(&n, creds, candidate.clone()).await;
                 assert_eq!(server.saw(), Vec::<String>::new(), "{who}, {what}: {v}");
@@ -984,7 +1026,7 @@ fn obs_024_a_simulation_fetches_within_this_nodes_budget() {
                 5,
             ),
         ] {
-            let (s, v) = simulate(&n, &n.viewer, candidate).await;
+            let (s, v) = simulate(&n, &n.operator, candidate).await;
             assert_eq!(s, StatusCode::OK, "{what}: {v}");
             assert_eq!(server.saw().len(), fetched, "{what}: {:?}", server.saw());
         }

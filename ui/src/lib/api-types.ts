@@ -3323,7 +3323,9 @@ export interface paths {
          *     viewer role (agents: `config:read` and `querylog:read`). A caller who isn't an administrator
          *     can name only the local files (a list's `path`, a zone's `file`, `[local] hosts_files`, an
          *     upstream's TLS files) and plugin upstreams that the configuration in effect names: anything
-         *     else is refused before it's read (422, ADR-180).
+         *     else is refused before it's read (422, ADR-180). A blocklist address that the configuration in
+         *     effect doesn't have needs the operator role (agents: `config:write:lists`), because this node
+         *     downloads it (422, ADR-342).
          */
         post: operations["simulate"];
         delete?: never;
@@ -20350,7 +20352,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The configuration isn't valid, the window isn't a duration of at most 7 days (`simulation_window`), or a caller below admin named a new local file, program or socket. */
+            /** @description The configuration isn't valid, the window isn't a duration of at most 7 days (`simulation_window`), or a caller below admin named a new local file, program or socket, or one below operator a new list address. */
             422: {
                 headers: {
                     [name: string]: unknown;

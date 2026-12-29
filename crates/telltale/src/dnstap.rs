@@ -9,10 +9,13 @@
 //! `try_send`; a full queue drops the copy (counted), never the query. A writer thread speaks
 //! Frame Streams (the bidirectional handshake: READY → ACCEPT → START) and reconnects with
 //! backoff when the reader goes away.
+//!
+//! `[telemetry.qlog] privacy_level` holds here too (ADR-343): at 2 the copies don't say which client
+//! asked, at 3 there are none. The names stay: a DNS message without them is of no use.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,10 +38,19 @@ const CLIENT_RESPONSE: u64 = 6;
 const FORWARDER_QUERY: u64 = 7;
 const FORWARDER_RESPONSE: u64 = 8;
 
+/// Privacy levels (`[telemetry.qlog] privacy_level`): from this one no client is named, and from
+/// this one nothing is copied.
+const NO_CLIENTS: u8 = 2;
+const NOTHING: u8 = 3;
+
 /// Who the exchange was with.
 enum Side {
     /// A client's query to us.
-    Client { peer: IpAddr, transport: Transport },
+    Client {
+        /// `None`: left out, by the privacy level.
+        peer: Option<IpAddr>,
+        transport: Transport,
+    },
     /// Our query to an upstream (its address, if known, and dnstap's `SocketProtocol`).
     Forwarder {
         upstream: Option<std::net::SocketAddr>,
@@ -56,12 +68,72 @@ struct Copy {
     response_ns: u128,
 }
 
+impl Copy {
+    /// REQ: OBS-007, OBS-003 (ADR-343) — removes what says which client asked: its address, and in the
+    /// messages (a client's, or the one sent on to an upstream) the EDNS options that carry one.
+    fn leave_out_client(&mut self) {
+        if let Side::Client { peer, .. } = &mut self.side {
+            *peer = None;
+        }
+        for m in std::iter::once(&mut self.query).chain(self.response.as_mut()) {
+            if !blank_client_options(m) {
+                m.clear();
+            }
+        }
+    }
+}
+
+/// Zeroes the values of the EDNS options in `m` that may tell clients apart: the address of a client
+/// subnet, and every option that isn't one of the standard ones known to say nothing of the client (so
+/// cookies, dnsmasq's MAC address, and what vendors add). The message keeps its length and stays
+/// readable. `false`: it can't be read to its end, so they may be anywhere.
+fn blank_client_options(m: &mut [u8]) -> bool {
+    use telltale_proto::opt;
+    let Ok(records) = telltale_proto::records(m) else {
+        return false;
+    };
+    let mut opts = Vec::new();
+    for r in records {
+        match r {
+            Ok(r) if r.is_opt() => opts.push((r.rdata_off, usize::from(r.rdlen))),
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    for (off, len) in opts {
+        let Some(mut rest) = m.get_mut(off..off + len) else {
+            return false;
+        };
+        while !rest.is_empty() {
+            let [c0, c1, l0, l1, after @ ..] = rest else {
+                return false;
+            };
+            let code = u16::from_be_bytes([*c0, *c1]);
+            let n = usize::from(u16::from_be_bytes([*l0, *l1]));
+            let Some((value, next)) = after.split_at_mut_checked(n) else {
+                return false;
+            };
+            match code {
+                // Family and prefix lengths, then the address.
+                opt::ECS => value.iter_mut().skip(4).for_each(|b| *b = 0),
+                // NSID, DNSSEC algorithms, expire, keepalive, padding, chain, key tags, errors.
+                opt::NSID | 5..=7 | 9 | 11..=15 => {}
+                _ => value.fill(0),
+            }
+            rest = next;
+        }
+    }
+    true
+}
+
 /// The query path's handle: sampling and the queue.
 pub(crate) struct Tap {
     every: u64,
     seen: AtomicU64,
     /// REQ: OBS-007 (T9.19) — upstream exchanges seen (sampled on their own count).
     seen_forwarder: AtomicU64,
+    /// REQ: OBS-007, OBS-003 (ADR-343) — `[telemetry.qlog] privacy_level`, read by the writer too.
+    privacy: std::sync::Arc<AtomicU8>,
     tx: SyncSender<Copy>,
     /// Copies dropped: the queue was full, the reader couldn't be reached, or a write to it
     /// failed (`telltale_dnstap_dropped_total`).
@@ -82,7 +154,30 @@ fn now_ns() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
+/// REQ: OBS-007, OBS-003 (ADR-343) — what the level means for dnstap, said once when it is set.
+fn say_level(level: u8) {
+    if level >= NOTHING {
+        warn!(
+            privacy_level = level,
+            "dnstap: nothing is copied at this privacy level"
+        );
+    } else if level > 0 {
+        warn!(
+            privacy_level = level,
+            client_addresses = level < NO_CLIENTS,
+            "dnstap sends the names asked for as they are, at this privacy level too"
+        );
+    }
+}
+
 impl Tap {
+    /// REQ: OBS-007, OBS-003 (ADR-343) — the privacy level after a reload.
+    pub(crate) fn set_privacy(&self, level: u8) {
+        if self.privacy.swap(level, Ordering::Relaxed) != level {
+            say_level(level);
+        }
+    }
+
     /// Offers one answered (or dropped) query; copies it if it's sampled.
     pub(crate) fn offer(
         &self,
@@ -96,11 +191,15 @@ impl Tap {
             .seen
             .fetch_add(1, Ordering::Relaxed)
             .is_multiple_of(self.every)
+            || self.privacy.load(Ordering::Relaxed) >= NOTHING
         {
             return;
         }
         let c = Copy {
-            side: Side::Client { peer, transport },
+            side: Side::Client {
+                peer: Some(peer),
+                transport,
+            },
             query: query.to_vec(),
             response: response.map(<[u8]>::to_vec),
             query_ns: u128::from(query_us) * 1000,
@@ -119,6 +218,7 @@ impl Tap {
             .seen_forwarder
             .fetch_add(1, Ordering::Relaxed)
             .is_multiple_of(self.every)
+            || self.privacy.load(Ordering::Relaxed) >= NOTHING
         {
             return;
         }
@@ -163,25 +263,30 @@ pub(crate) fn start(cfg: &telltale_config::Config) -> Option<std::sync::Arc<Tap>
     let identity = crate::http::node_name(cfg);
     let dropped = std::sync::Arc::new(AtomicU64::new(0));
     let writer_dropped = std::sync::Arc::clone(&dropped);
+    let privacy = std::sync::Arc::new(AtomicU8::new(cfg.telemetry.qlog.privacy_level));
+    let writer_privacy = std::sync::Arc::clone(&privacy);
     let spawned = std::thread::Builder::new()
         .name("dnstap".into())
-        .spawn(move || writer(&target, &rx, identity.as_bytes(), &writer_dropped));
+        .spawn(move || {
+            writer(
+                &target,
+                &rx,
+                identity.as_bytes(),
+                &writer_dropped,
+                &writer_privacy,
+            );
+        });
     if let Err(e) = spawned {
         warn!("dnstap disabled: cannot start its thread: {e}");
         return None;
     }
     info!(sample_every = d.sample_every, "dnstap output started");
-    // REQ: OBS-007, OBS-003 — its copies are the DNS messages themselves.
-    if cfg.telemetry.qlog.privacy_level > 0 {
-        warn!(
-            privacy_level = cfg.telemetry.qlog.privacy_level,
-            "dnstap sends full query names and client addresses: the privacy level doesn't apply to it"
-        );
-    }
+    say_level(cfg.telemetry.qlog.privacy_level);
     let tap = std::sync::Arc::new(Tap {
         every: u64::from(d.sample_every.max(1)),
         seen: AtomicU64::new(0),
         seen_forwarder: AtomicU64::new(0),
+        privacy,
         tx,
         dropped,
     });
@@ -271,7 +376,13 @@ fn read_control(s: &mut dyn Stream) -> std::io::Result<u32> {
     Ok(u32::from_be_bytes([body[0], body[1], body[2], body[3]]))
 }
 
-fn writer(target: &Target, rx: &Receiver<Copy>, identity: &[u8], dropped: &AtomicU64) {
+fn writer(
+    target: &Target,
+    rx: &Receiver<Copy>,
+    identity: &[u8],
+    dropped: &AtomicU64,
+    privacy: &AtomicU8,
+) {
     let version = format!("TelltaleDNS {}", crate::build_info::VERSION);
     let mut conn: Option<Box<dyn Stream>> = None;
     let mut backoff = Duration::from_secs(1);
@@ -302,9 +413,15 @@ fn writer(target: &Target, rx: &Receiver<Copy>, identity: &[u8], dropped: &Atomi
                 }
             }
         }
-        let Some(c) = c else {
+        let Some(mut c) = c else {
             continue;
         };
+        // REQ: OBS-007, OBS-003 (ADR-343) — the level now: the copy may have waited since before a change.
+        match privacy.load(Ordering::Relaxed) {
+            NOTHING.. => continue,
+            NO_CLIENTS => c.leave_out_client(),
+            _ => {}
+        }
         let Some(s) = conn.as_mut() else {
             dropped.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -381,8 +498,10 @@ fn dnstap(identity: &[u8], version: &[u8], kind: u64, c: &Copy) -> Vec<u8> {
     };
     match c.side {
         Side::Client { peer, transport } => {
-            let (family, addr) = family_addr(peer);
-            uint(&mut m, 2, family);
+            let from = peer.map(family_addr);
+            if let Some((family, _)) = &from {
+                uint(&mut m, 2, *family);
+            }
             // SocketProtocol: UDP 1, TCP 2, DOT 3, DOH 4, DOQ 7.
             let proto = match transport {
                 Transport::Udp => 1,
@@ -392,7 +511,9 @@ fn dnstap(identity: &[u8], version: &[u8], kind: u64, c: &Copy) -> Vec<u8> {
                 Transport::Doq => 7,
             };
             uint(&mut m, 3, proto);
-            bytes(&mut m, 4, &addr);
+            if let Some((_, addr)) = &from {
+                bytes(&mut m, 4, addr);
+            }
         }
         // REQ: OBS-007 (T9.19) — the upstream is the responder: response_address/port.
         Side::Forwarder { upstream, protocol } => {
@@ -411,13 +532,17 @@ fn dnstap(identity: &[u8], version: &[u8], kind: u64, c: &Copy) -> Vec<u8> {
     let nanos = |ns: u128| u32::try_from(ns % 1_000_000_000).unwrap_or(0);
     uint(&mut m, 8, secs(c.query_ns));
     fixed32(&mut m, 9, nanos(c.query_ns));
-    bytes(&mut m, 10, &c.query);
+    if !c.query.is_empty() {
+        bytes(&mut m, 10, &c.query);
+    }
     if matches!(kind, CLIENT_RESPONSE | FORWARDER_RESPONSE)
         && let Some(r) = &c.response
     {
         uint(&mut m, 12, secs(c.response_ns));
         fixed32(&mut m, 13, nanos(c.response_ns));
-        bytes(&mut m, 14, r);
+        if !r.is_empty() {
+            bytes(&mut m, 14, r);
+        }
     }
     let mut d = Vec::with_capacity(m.len() + 64);
     bytes(&mut d, 1, identity);
@@ -568,6 +693,136 @@ mod tests {
             assert!(inner.iter().all(|x| x.0 != 4), "no client address");
             assert_eq!(get(10).1, q);
             assert_eq!(inner.iter().any(|x| x.0 == 14), kind == FORWARDER_RESPONSE);
+        }
+    }
+
+    /// A query for `a.` with an OPT record that holds `options` (code, value).
+    fn with_options(options: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut rdata = Vec::new();
+        for (code, value) in options {
+            rdata.extend_from_slice(&code.to_be_bytes());
+            rdata.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+            rdata.extend_from_slice(value);
+        }
+        let mut m =
+            b"\x00\x07\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01\x01a\x00\x00\x01\x00\x01".to_vec();
+        m.extend_from_slice(b"\x00\x00\x29\x04\xd0\x00\x00\x00\x00");
+        m.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+        m.extend(rdata);
+        m
+    }
+
+    /// REQ: OBS-007, OBS-003 (ADR-343) — from privacy level 2 a copy doesn't say which client asked: no
+    /// address in the frame, and none in the messages' EDNS options, the one to an upstream included. What
+    /// can't be read to its end is left out.
+    #[test]
+    fn obs_007_no_client_is_named_from_privacy_level_2() {
+        let mac = [2u8, 0, 0, 0xaa, 0xbb, 0xcc];
+        let q = with_options(&[
+            (8, &[0, 1, 32, 0, 192, 168, 1, 5]),
+            (10, b"cookie-1"),
+            (12, &[7, 7]),
+            (20292, b"ODNS-192.168.1.5"),
+            (65001, &mac),
+        ]);
+        let blank = with_options(&[
+            (8, &[0, 1, 32, 0, 0, 0, 0, 0]),
+            (10, &[0; 8]),
+            (12, &[7, 7]),
+            (20292, &[0; 16]),
+            (65001, &[0; 6]),
+        ]);
+        let copy = |side, query: &[u8]| Copy {
+            side,
+            query: query.to_vec(),
+            response: Some(query.to_vec()),
+            query_ns: 1,
+            response_ns: 2,
+        };
+        let client = || Side::Client {
+            peer: Some("192.168.1.5".parse().unwrap()),
+            transport: Transport::Dot,
+        };
+        let upstream = || Side::Forwarder {
+            upstream: Some("9.9.9.9:853".parse().unwrap()),
+            protocol: 3,
+        };
+        let inner = |c: &Copy, kind| {
+            let top = fields(&dnstap(b"node", b"v", kind, c));
+            fields(&top.iter().find(|x| x.0 == 14).unwrap().1)
+        };
+        for (side, kind) in [
+            (client(), CLIENT_RESPONSE),
+            (upstream(), FORWARDER_RESPONSE),
+        ] {
+            let mut c = copy(side, &q);
+            c.leave_out_client();
+            let f = inner(&c, kind);
+            let get = |n: u32| f.iter().find(|x| x.0 == n);
+            assert!(get(4).is_none(), "no client address");
+            assert_eq!(get(3).unwrap().2, 3, "the protocol stays");
+            assert_eq!(get(10).unwrap().1, blank);
+            assert_eq!(get(14).unwrap().1, blank);
+            assert_eq!(get(5).is_some(), kind == FORWARDER_RESPONSE);
+        }
+        // Cut short inside the options.
+        let mut c = copy(client(), &q[..q.len() - 3]);
+        c.leave_out_client();
+        let f = inner(&c, CLIENT_RESPONSE);
+        assert!(f.iter().all(|x| x.0 != 10 && x.0 != 14), "no message");
+    }
+
+    /// REQ: OBS-007, OBS-003 (ADR-343) — the level is the one in effect now: 3 copies nothing, a copy that
+    /// waited in the queue is sent as the new level says, and a lower level brings the copies back.
+    #[test]
+    fn obs_007_the_privacy_level_is_followed_while_running() {
+        let q = with_options(&[]);
+        let peer: IpAddr = "192.168.1.5".parse().unwrap();
+        let (tx, rx) = sync_channel::<Copy>(10);
+        let tap = Tap {
+            every: 1,
+            seen: AtomicU64::new(0),
+            seen_forwarder: AtomicU64::new(0),
+            privacy: std::sync::Arc::new(AtomicU8::new(3)),
+            tx,
+            dropped: std::sync::Arc::new(AtomicU64::new(0)),
+        };
+        tap.offer(peer, Transport::Udp, &q, None, 1);
+        assert!(rx.try_recv().is_err(), "nothing at level 3");
+        tap.set_privacy(0);
+        tap.offer(peer, Transport::Udp, &q, None, 1);
+        assert!(rx.try_recv().is_ok());
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target::Tcp(l.local_addr().unwrap().to_string());
+        for (level, sent) in [(0, Some(true)), (2, Some(false)), (3, None)] {
+            tap.set_privacy(0);
+            // Taken at level 0, written at `level`.
+            tap.offer(peer, Transport::Udp, &q, None, 1);
+            let c = rx.try_recv().unwrap();
+            let (tx, rx) = sync_channel::<Copy>(1);
+            let privacy = AtomicU8::new(level);
+            let got = std::thread::scope(|s| {
+                let reader = s.spawn(|| {
+                    let (mut s, _) = l.accept().unwrap();
+                    let s: &mut dyn Stream = &mut s;
+                    assert_eq!(read_control(s).unwrap(), READY);
+                    s.write_all(&control(ACCEPT, true)).unwrap();
+                    assert_eq!(read_control(s).unwrap(), START);
+                    let mut rest = Vec::new();
+                    s.read_to_end(&mut rest).unwrap();
+                    rest
+                });
+                let (target, privacy) = (&target, &privacy);
+                s.spawn(move || writer(target, &rx, b"node", &AtomicU64::new(0), privacy));
+                tx.send(c).unwrap();
+                drop(tx);
+                reader.join().unwrap()
+            });
+            let stop = control(STOP, false);
+            let frames = got.strip_suffix(stop.as_slice()).unwrap();
+            let named = frames.windows(4).any(|w| w == [192, 168, 1, 5]);
+            assert_eq!((!frames.is_empty()).then_some(named), sent, "level {level}");
         }
     }
 }

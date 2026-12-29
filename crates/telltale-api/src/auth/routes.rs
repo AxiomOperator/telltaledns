@@ -380,6 +380,20 @@ fn csrf_rejected(principal: &Principal, method: &Method, headers: &HeaderMap) ->
     })
 }
 
+/// REQ: AGT-007 (ADR-341) — an agent's request, where a person has to approve its changes. The MCP server
+/// sees to the approval of what it sends itself.
+fn approved(
+    auth: &AuthState,
+    req: &axum::extract::Request,
+    in_process: bool,
+) -> Result<(), Problem> {
+    if in_process {
+        return Ok(());
+    }
+    let uri = req.uri();
+    super::agent::check_approval(auth.agents(), req.method(), uri.path(), uri.query())
+}
+
 /// Authenticates every request to the routes it wraps; puts the [`Principal`] in the
 /// request extensions. Session-authenticated changes need the `X-CSRF-Token` header.
 pub async fn authenticate(
@@ -475,6 +489,9 @@ pub async fn authenticate(
             why.as_deref(),
             (!in_process).then_some(now_ms),
         ) {
+            return p.into_response();
+        }
+        if let Err(p) = approved(&auth, &req, in_process) {
             return p.into_response();
         }
         // REQ: AGT-004 — a group-restricted agent's reads are narrowed to its group,

@@ -483,6 +483,32 @@ pub(crate) fn new_local_name(current: &Config, candidate: &Config) -> Option<Str
     None
 }
 
+/// REQ: OBS-024, FLT-004 (ADR-342) — the first list of `candidate` with an address that no list of
+/// `current` has: a simulation would download it, and its answer would say whether something is there.
+pub(crate) fn new_list_url(current: &Config, candidate: &Config) -> Option<String> {
+    candidate
+        .list
+        .iter()
+        .position(|l| {
+            l.url
+                .as_ref()
+                .is_some_and(|u| !current.list.iter().any(|c| c.url.as_ref() == Some(u)))
+        })
+        .map(|i| format!("list[{i}].url"))
+}
+
+/// REQ: OBS-024 (ADR-342) — `POST /api/v1/simulate`'s refusal of a [`new_list_url`]: the same whatever
+/// is, or isn't, at the address.
+pub(crate) fn list_url_refused(field: &str) -> Problem {
+    Problem::new(
+        Code::InvalidConfig,
+        format!(
+            "`{field}`: this node would download the list from an address it doesn't use yet, which needs the operator role (agents: the `config:write:lists` scope)"
+        ),
+    )
+    .hint("An operator can run this simulation; anyone else can simulate the change with the list's rules in `rules`.")
+}
+
 /// REQ: OBS-024 (ADR-180) — `candidate` as this node fetches and compiles its lists for a
 /// simulation: with this node's `[filter]` link-local switch, byte cap and timeout, and its
 /// `compile_memory` and `max_regexes` (a candidate's take effect only after a restart: `[filter]`

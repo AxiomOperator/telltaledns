@@ -3365,8 +3365,9 @@ impl Backend for Federated {
         config: serde_json::Value,
         opts: telltale_api::SimulateOpts,
         by_admin: bool,
+        may_fetch: bool,
     ) -> telltale_api::BoxFuture<Result<telltale_api::model::Simulation, Problem>> {
-        self.local.simulate(config, opts, by_admin)
+        self.local.simulate(config, opts, by_admin, may_fetch)
     }
     fn client_name(&self, ip: IpAddr) -> Option<String> {
         self.local.client_name(ip)

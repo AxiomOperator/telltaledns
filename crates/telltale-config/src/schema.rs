@@ -2641,7 +2641,8 @@ pub struct AgentsConfig {
     /// Requests per minute per agent token, unless the token sets its own.
     pub rate_per_minute: u32,
     /// REQ: AGT-007 — agents' planned changes wait for an operator's approval ("Agent
-    /// changes" in the web UI) before `apply_plan` succeeds.
+    /// changes" in the web UI) before `apply_plan` succeeds, and a change an agent sends to the REST
+    /// API without a plan is refused (ADR-341).
     pub require_approval: bool,
 }
 

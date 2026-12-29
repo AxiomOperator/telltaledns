@@ -2623,6 +2623,9 @@ async fn reload(
         .pipeline
         .telemetry
         .set_privacy(new.telemetry.qlog.privacy_level);
+    if let Some(tap) = sources.pipeline.dnstap.get() {
+        tap.set_privacy(new.telemetry.qlog.privacy_level);
+    }
     config_marker(sources, current, &new);
     // REQ: OBS-010 (ADR-179) — the files before the configuration made from them, so whoever
     // reads the new configuration also reads its files (the alert check compares the two); and

@@ -8949,6 +8949,48 @@ async fn api_016_a_group_restricted_token_runs_no_remove_tool() {
     assert!(backend.writes().is_empty(), "{:?}", backend.writes());
 }
 
+/// REQ: AGT-007, AGT-009 (ADR-341) — with `[agents] require_approval` an agent's own REST write is refused
+/// and reaches nothing; its dry run, a person's write, and what an agent may do at once aren't.
+#[tokio::test]
+async fn agt_007_an_agents_rest_write_needs_a_plan_when_approval_is_on() {
+    let app = app_over(Arc::new(MirrorBackend {
+        inner: Fake::default(),
+    }));
+    let agent = agent_token(&app, "writer", &["config:write:lists", "ops:cache"]).await;
+    let call = |bearer: &str, method: &str, uri: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .header("x-telltale-reason", "a test of the approval")
+            .body(Body::from(r#"{"url":"https://lists.example/ads.txt"}"#))
+            .unwrap()
+    };
+    let refused = |v: &serde_json::Value| v["detail"].as_str().unwrap_or("").contains("approve");
+    let ads = "/api/v1/lists/ads";
+    let (_, _, v) = send(&app, call(&agent, "PUT", ads)).await;
+    assert!(!refused(&v), "approval is off: {v}");
+    app.auth.agents().set_require_approval(true);
+    for method in ["PUT", "DELETE"] {
+        let (s, _, v) = send(&app, call(&agent, method, ads)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{method}: {v}");
+        assert!(
+            refused(&v) && v["hint"].as_str().unwrap().contains("plan"),
+            "{v}"
+        );
+        let (_, _, v) = send(&app, call(&agent, method, &format!("{ads}?dryRun=true"))).await;
+        assert!(!refused(&v), "{method}, a dry run: {v}");
+        let twice = format!("{ads}?dryRun=true&dryRun=false");
+        let (s, _, v) = send(&app, call(&agent, method, &twice)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{method}, both values: {v}");
+        let (_, _, v) = send(&app, call(&app.bearer, method, ads)).await;
+        assert!(!refused(&v), "{method}, a person: {v}");
+    }
+    let (_, _, v) = send(&app, call(&agent, "POST", "/api/v1/cache/flush")).await;
+    assert!(!refused(&v), "at once: {v}");
+}
+
 /// REQ: API-016, AGT-007 (ADR-271) — with `[agents] require_approval` a remove plan waits for an
 /// operator: it is `pending`, applying it is refused and writes nothing, and once an operator
 /// approves it, it is applied.

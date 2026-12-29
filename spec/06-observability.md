@@ -132,7 +132,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 
 ### Others
 - **OTLP (P1):** the same metric set via OTLP/HTTP; optional QueryEvent export as OTel logs.
-- **dnstap (P1):** CLIENT_QUERY/CLIENT_RESPONSE and FORWARDER_QUERY/RESPONSE messages over Frame Streams (Unix or TCP), with sampling.
+- **dnstap (P1):** CLIENT_QUERY/CLIENT_RESPONSE and FORWARDER_QUERY/RESPONSE messages over Frame Streams (Unix or TCP), with sampling. No client is named from `privacy_level` 2, nothing is copied at 3 (ADR-343).
 - **Sinks (P1, ADR-292):** JSON-lines file (rotated), container `stdout` JSONL, syslog RFC 5424 (`udp://`, `tcp://`, `tls://`, `unix://`; `json` or `cef`), and batched HTTP webhook (`json_lines`, `json_array`, `otlp_logs`, `splunk_hec`, `loki`, `elastic_bulk`) with retry, compression (`gzip`/`zstd`), HTTP keep-alive, disk spill cap, selectable streams (`queries`, `audit`, `anomalies`, `annotations`), live hot reload, and full API/UI parity with GitOps guardrails (`ADR-284`).
 - **Grafana:** ship `deploy/grafana/telltale-dashboard.json` built on the Prometheus metrics.
 

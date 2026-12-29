@@ -11349,7 +11349,7 @@
           "config"
         ],
         "summary": "What a candidate configuration would have done (OBS-024).",
-        "description": "The body's `config` is a shared configuration as JSON: the sections a cluster replicates,\nas a Git commit's `telltale/shared.toml` becomes (`telltale config simulate` reads the TOML\nand sends this). Node-local sections are ignored: this node's own apply. Each logged query\nover `window` (default `[simulate] default_window`, at most 7 days; newest first, at most\n`[simulate] max_rows` rows and `max_secs` seconds) is decided again under the configuration\nin effect and under the candidate, and the differences are counted: newly blocked, newly\nallowed, a changed route, a changed answer, by name, device, and group. In a cluster every\nnode replays its own log (and the logs shipped to it) and the counts are summed; nodes that\ndidn't answer are in `missingNodes`. Nothing changes and nothing is audited. Needs the\nviewer role (agents: `config:read` and `querylog:read`). A caller who isn't an administrator\ncan name only the local files (a list's `path`, a zone's `file`, `[local] hosts_files`, an\nupstream's TLS files) and plugin upstreams that the configuration in effect names: anything\nelse is refused before it's read (422, ADR-180).",
+        "description": "The body's `config` is a shared configuration as JSON: the sections a cluster replicates,\nas a Git commit's `telltale/shared.toml` becomes (`telltale config simulate` reads the TOML\nand sends this). Node-local sections are ignored: this node's own apply. Each logged query\nover `window` (default `[simulate] default_window`, at most 7 days; newest first, at most\n`[simulate] max_rows` rows and `max_secs` seconds) is decided again under the configuration\nin effect and under the candidate, and the differences are counted: newly blocked, newly\nallowed, a changed route, a changed answer, by name, device, and group. In a cluster every\nnode replays its own log (and the logs shipped to it) and the counts are summed; nodes that\ndidn't answer are in `missingNodes`. Nothing changes and nothing is audited. Needs the\nviewer role (agents: `config:read` and `querylog:read`). A caller who isn't an administrator\ncan name only the local files (a list's `path`, a zone's `file`, `[local] hosts_files`, an\nupstream's TLS files) and plugin upstreams that the configuration in effect names: anything\nelse is refused before it's read (422, ADR-180). A blocklist address that the configuration in\neffect doesn't have needs the operator role (agents: `config:write:lists`), because this node\ndownloads it (422, ADR-342).",
         "operationId": "simulate",
         "requestBody": {
           "content": {
@@ -11383,7 +11383,7 @@
             }
           },
           "422": {
-            "description": "The configuration isn't valid, the window isn't a duration of at most 7 days (`simulation_window`), or a caller below admin named a new local file, program or socket.",
+            "description": "The configuration isn't valid, the window isn't a duration of at most 7 days (`simulation_window`), or a caller below admin named a new local file, program or socket, or one below operator a new list address.",
             "content": {
               "application/json": {
                 "schema": {

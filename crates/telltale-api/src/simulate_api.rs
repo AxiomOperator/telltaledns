@@ -59,13 +59,15 @@ pub(crate) fn agent_may_simulate(
 /// viewer role (agents: `config:read` and `querylog:read`). A caller who isn't an administrator
 /// can name only the local files (a list's `path`, a zone's `file`, `[local] hosts_files`, an
 /// upstream's TLS files) and plugin upstreams that the configuration in effect names: anything
-/// else is refused before it's read (422, ADR-180).
+/// else is refused before it's read (422, ADR-180). A blocklist address that the configuration in
+/// effect doesn't have needs the operator role (agents: `config:write:lists`), because this node
+/// downloads it (422, ADR-342).
 #[utoipa::path(post, path = "/api/v1/simulate", tag = "config",
     request_body = SimulateRequest,
     responses(
         (status = 200, body = Simulation, description = "The differences (or `available: false` and why)."),
         (status = 409, body = Problem, description = "This node is already running a simulation (`simulation_busy`); retry after Retry-After seconds."),
-        (status = 422, body = Problem, description = "The configuration isn't valid, the window isn't a duration of at most 7 days (`simulation_window`), or a caller below admin named a new local file, program or socket."),
+        (status = 422, body = Problem, description = "The configuration isn't valid, the window isn't a duration of at most 7 days (`simulation_window`), or a caller below admin named a new local file, program or socket, or one below operator a new list address."),
     ))]
 pub(crate) async fn simulate(
     State(backend): State<Shared>,
@@ -85,10 +87,26 @@ pub(crate) async fn simulate(
         until_s,
     };
     let s = backend
-        .simulate(req.config, opts, crate::config_api::by_admin(&p))
+        .simulate(
+            req.config,
+            opts,
+            crate::config_api::by_admin(&p),
+            may_fetch_lists(&p),
+        )
         .await
         .map_err(|e| sanitize_problem(&p, e))?;
     Ok(Json(s))
+}
+
+/// REQ: OBS-024, FLT-004 (ADR-342) — whether `p` may have this node download a list from an address it
+/// doesn't use yet: who may save such a list or check it (`POST /api/v1/checks/list`): an operator,
+/// and an agent with the scope for lists. The answer tells whether something answers at the address,
+/// inside this network too.
+pub(crate) fn may_fetch_lists(p: &crate::auth::Principal) -> bool {
+    p.role >= crate::auth::Role::Operator
+        && p.agent
+            .as_ref()
+            .is_none_or(|g| g.scopes.contains("config:write:lists"))
 }
 
 /// REQ: FLT-005, AGT-004 (GitHub issue #73) — whether `p` may read every device: a person, or an
@@ -150,6 +168,22 @@ mod tests {
     const PLAIN: &str = "Use the address, or name the device first.";
     const FULLER: &str =
         "`tv` is what your router calls 192.168.1.102. Use the address, or name the device first.";
+
+    /// REQ: OBS-024, AGT-004 (ADR-342) — who may have the node download a list from a new address.
+    #[test]
+    fn obs_024_a_new_list_address_needs_an_operator() {
+        assert!(may_fetch_lists(&principal(None)));
+        let viewer = Principal {
+            role: Role::Viewer,
+            ..principal(None)
+        };
+        assert!(!may_fetch_lists(&viewer));
+        assert!(!may_fetch_lists(&bot(
+            &["querylog:read", "config:read"],
+            None
+        )));
+        assert!(may_fetch_lists(&bot(&["config:write:lists"], None)));
+    }
 
     fn refusal() -> Problem {
         Problem::new(Code::InvalidConfig, "`tv` isn't a named device")

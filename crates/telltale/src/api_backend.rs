@@ -4749,6 +4749,7 @@ impl Backend for ApiBackend {
         config: serde_json::Value,
         opts: telltale_api::SimulateOpts,
         by_admin: bool,
+        may_fetch: bool,
     ) -> telltale_api::BoxFuture<Result<telltale_api::model::Simulation, Problem>> {
         let src = Arc::clone(&self.src);
         let mut config = config;
@@ -4778,6 +4779,10 @@ impl Backend for ApiBackend {
             if !by_admin && let Some(field) = crate::simulate::new_local_name(&current, &candidate)
             {
                 return Err(crate::simulate::local_name_refused(&field));
+            }
+            // REQ: OBS-024 (ADR-342) — refused before anything is downloaded, here or on a peer.
+            if !may_fetch && let Some(field) = crate::simulate::new_list_url(&current, &candidate) {
+                return Err(crate::simulate::list_url_refused(&field));
             }
             crate::simulate::simulate_with(&src, current, Arc::new(candidate), Some(peers), &opts)
                 .await

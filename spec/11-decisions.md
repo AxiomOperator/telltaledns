@@ -7441,7 +7441,7 @@ REQ: DNS-011, NFR-004.
 
 REQ: NFR-001, API-012.
 
-## ADR-327 — Regex rules that would apply too widely are left out, and lists are compiled again when their reading changes (Proposed)
+## ADR-327 — Regex rules that would apply too widely are left out, and lists are compiled again when their reading changes (Accepted)
 
 **Context:** FLT-001, FLT-003. ADR-017 says that a rule is never applied without a modifier it has. The snapshot's regex rules hold only query types and `$important`, and a `/regex/` line with `$client`, `$denyallow` or `$dnsrewrite` was applied to everyone, without them. A line such as `example.org|` reads as a regex with an empty alternative, which matches every name: in a block list it blocked all DNS of the groups using it, in an allow list it turned blocking off. A snapshot was reused whenever its lists were unchanged, so a corrected parser would have changed nothing until a list changed.
 
@@ -7459,7 +7459,7 @@ REQ: NFR-001, API-012.
 
 REQ: FLT-001, FLT-003.
 
-## ADR-328 — A cache view stays with its upstream group's servers across reloads (Proposed)
+## ADR-328 — A cache view stays with its upstream group's servers across reloads (Accepted)
 
 **Context:** DNS-006, UPS-007. ADR-096 relies on the cache keeping the answers of different upstream groups apart. The view in the key was the group's position in the configuration, and the cache is kept across reloads, so an edit that moved a group (one made in the web UI is enough) handed its cached answers to the group now in its place: a child's device could get the unfiltered answer, and the other way round. A question on its way when the reload came was asked of the group in its place too.
 
@@ -7478,7 +7478,7 @@ REQ: FLT-001, FLT-003.
 
 REQ: DNS-006, DNS-009, UPS-007.
 
-## ADR-331 — Upstreams that say nothing: one bounded attempt to connect, a PING on DoH, and the next server or address (Proposed)
+## ADR-331 — Upstreams that say nothing: one bounded attempt to connect, a PING on DoH, and the next server or address (Accepted)
 
 **Context:** UPS-001, UPS-008, UPS-009, NFR-004. Pooled TCP and DoT connections and DoQ end a connection that has gone silent (`spec/04` §5, ADR-235). Four other places waited on something that says nothing: a DoH connection dropped without a FIN was used until TCP gave up, many minutes later; opening a TCP or TLS connection had no limit and every waiting query began one of its own; a bootstrap lookup asked its servers one after the other, 2 s each, inside a query that has 1 s; and only the first of a hostname's addresses was ever used.
 
@@ -7497,7 +7497,7 @@ REQ: DNS-006, DNS-009, UPS-007.
 
 REQ: UPS-001, UPS-008, UPS-009, NFR-004.
 
-## ADR-332 — Nothing is deleted for its age in the day after a clock jump (Proposed)
+## ADR-332 — Nothing is deleted for its age in the day after a clock jump (Accepted)
 
 **Context:** OBS-003, OBS-004, API-006, ADR-299. The query log, the statistics and the audit log are kept for a number of days by the wall clock. A clock that jumps years ahead (a flat RTC battery, a wrong manual setting, a resumed VM) makes all of it look expired, and it was deleted within the hour. Putting the clock right doesn't bring it back.
 
@@ -7511,7 +7511,7 @@ REQ: UPS-001, UPS-008, UPS-009, NFR-004.
 
 REQ: OBS-003, OBS-004, API-006.
 
-## ADR-333 — The last connections of an HTTP listener are for addresses that hold few (Proposed)
+## ADR-333 — The last connections of an HTTP listener are for addresses that hold few (Accepted)
 
 **Context:** NFR-001, API-003, OPS-009. The API listener (plain or HTTPS) and the metrics listener each hold at most 256 connections, taken in order of arrival, before the address is checked against `[access] allowed_networks`. One device that opened 256 and sent nothing kept everyone out for 30 s at a time, and could go on. `telltale health` and a Kubernetes probe were kept out too, so the node was restarted although DNS was fine.
 
@@ -7526,7 +7526,7 @@ REQ: OBS-003, OBS-004, API-006.
 
 REQ: NFR-001, API-003, OPS-009.
 
-## ADR-336 — Edge builds are published only from commits CI passed (Proposed)
+## ADR-336 — Edge builds are published only from commits CI passed (Accepted)
 
 **Context:** OPS-004, NFR-005. A push to `main` started CI and the image workflow at the same time. The image workflow published the `edge` image, chart and signed binaries whatever CI said, and nodes on the edge channel install new builds by themselves. A commit that failed its tests could answer a home's DNS before anyone saw the failure.
 
@@ -7540,7 +7540,7 @@ REQ: NFR-001, API-003, OPS-009.
 
 REQ: OPS-004, NFR-005.
 
-## ADR-337 — The installer's unit files and starter config are signed release assets (Proposed)
+## ADR-337 — The installer's unit files and starter config are signed release assets (Accepted)
 
 **Context:** OPS-004, NFR-005. `install.sh` checked the binary against the release's signature, but took the systemd units and the starter config from the head of `main`, unsigned, also for a stable release. Those files run as root or say what the service may do, and a unit from `main` can name options the released binary doesn't have.
 
@@ -7554,7 +7554,7 @@ REQ: OPS-004, NFR-005.
 
 REQ: OPS-004, NFR-005.
 
-## ADR-338 — A Gateway listener for its own namespace gives no names to other namespaces' routes (Proposed)
+## ADR-338 — A Gateway listener for its own namespace gives no names to other namespaces' routes (Accepted)
 
 **Context:** DNS-023, ADR-306. A route's status can say `Accepted=True` without naming a listener: controllers write that when any one of the Gateway's listeners took the route. The reader then used every listener whose hostname matched. On a shared Gateway with one listener for all namespaces and one for its own, a route of another namespace could publish a name that only the second listener serves.
 
@@ -7568,7 +7568,7 @@ REQ: OPS-004, NFR-005.
 
 REQ: DNS-023.
 
-## ADR-339 — A damaged stored list keeps the snapshot in use for up to a day (Proposed)
+## ADR-339 — A damaged stored list keeps the snapshot in use for up to a day (Accepted)
 
 **Context:** FLT-004. A failed compile keeps the previous snapshot, so one list whose stored copy can't be read stopped every later compile for good. Setting that copy aside and compiling without the list solves that, but when its source is down too, the new snapshot replaces one that still has the list's rules, and a primary sends it to every node: names that were blocked no longer are.
 
@@ -7583,7 +7583,7 @@ REQ: DNS-023.
 
 REQ: FLT-004.
 
-## ADR-340 — One sort routine for the code off the query path, to keep the image under its cap (Proposed)
+## ADR-340 — One sort routine for the code off the query path, to keep the image under its cap (Accepted)
 
 **Context:** NFR-001, OPS-001, ADR-269, ADR-322. The fixes of the December 2026 review took the amd64 image from 16.73 to 16.83 MiB, over the 16.75 MiB cap of ADR-322. The symbols of the release binary show where room is: the standard library's stable sort is compiled again for every element type and every closure, 217 times, about 1.3 MB of code in all. Most of these sort the rows of a page, a report or a settings file.
 
@@ -7599,3 +7599,53 @@ REQ: FLT-004.
 **Consequences:** such a sort takes a list of positions more (8 bytes an element) and a call through a pointer for each comparison. That is not measured; the lists are those of a page. New code off the query path should use it where it sorts by a closure.
 
 REQ: NFR-001, OPS-001.
+
+## ADR-341 — With `[agents] require_approval`, an agent's change to the REST API without a plan is refused (Accepted)
+
+**Context:** AGT-007, AGT-009. `require_approval` makes a plan wait for a person. The same agent token could send the same change to the REST API itself, and nobody was asked: the setting held only for agents that kept to the plan tools.
+
+**Decision (the owner, 2026-12-29):**
+1. While it is on, an agent token's own REST call for a change that a person would have to approve answers 403 and says how to plan it: every configuration change (`config:write:*`), and pins, rollouts, promotion, removing a node, updates, drills and failover tests.
+2. Still allowed at once: what the MCP server does without a plan too (pausing blocking, flushing the cache, maintenance, notes, acknowledging anomalies), checks and test messages, ending a drill or a failover test early, and a DHCP host's leases.
+3. A dry run (`?dryRun=true`) is allowed on the routes that have one. A test compares the list of those that don't with the API's description.
+4. The calls the MCP server makes for a tool aren't checked again: it asks for the approval itself.
+
+**Alternatives:**
+- *Turn such a call into a plan:* a client that expects the change to be made would be told of success before anyone approved it.
+- *Say in the docs that REST isn't covered:* whoever turns the setting on expects a person in the loop.
+
+**Consequences:** an agent that writes over REST stops working when the setting is on, until it uses plans. People and their own API tokens aren't affected. What has no plan tool (updates, promoting a rollout) can't be done by an agent while the setting is on.
+
+REQ: AGT-007, AGT-009.
+
+## ADR-342 — A simulation downloads a list from a new address only for an operator (Accepted)
+
+**Context:** OBS-024, FLT-004, ADR-180. `POST /api/v1/simulate` takes a whole candidate configuration, and a list in it with a new address is downloaded. Whoever may read could name an address inside the network and learn from the answer whether something is there. Saving or checking such a list needs the operator role.
+
+**Decision (the owner, 2026-12-29):** a candidate that has a list address no list of the configuration in effect has needs the operator role (an agent: `config:write:lists`). Anyone else gets 422 before anything is downloaded, the same whatever the address. The configuration's own addresses and lists with inline `rules` aren't affected.
+
+**Alternatives:**
+- *Refuse private addresses only, for viewers:* a name can lead to one, and the node's own network may use public ones.
+- *Leave it, with the limits of ADR-180:* they bound the amount, not the question.
+
+**Consequences:** `telltale config simulate` with a viewer's token doesn't take a new list by address.
+
+REQ: OBS-024, FLT-004.
+
+## ADR-343 — dnstap follows the privacy level for client addresses, and stops at level 3 (Accepted)
+
+**Context:** OBS-007, OBS-003. dnstap sends the DNS messages themselves, whatever `[telemetry.qlog] privacy_level` said, client addresses included. Names in a message can't be replaced by a hash without making it another message.
+
+**Decision (the owner, 2026-12-29):**
+1. At level 2 a copy doesn't say which client asked: the frame has no client address, and in the messages the values of the EDNS options that may tell clients apart are zeroed: the address of a client subnet, and every option that isn't one of the standard ones known to say nothing of the client (so cookies, dnsmasq's MAC address, and what vendors add). That holds for the copies of upstream traffic too. A message that can't be read to its end is left out.
+2. At level 3 nothing is copied.
+3. Names are sent as they are at levels 0 to 2, and a warning says so when the level is above 0.
+4. A change of the level holds at once, also for copies that wait in the queue.
+
+**Alternatives:**
+- *Switch dnstap off from level 1:* loses the tool for those who only want the query log hashed.
+- *Remove the options:* moves what follows; the reader would see a message that was never sent.
+
+**Consequences:** the query path does one more relaxed load, for a sampled query and only with dnstap on. The options are looked for in the writer's thread. A reverse lookup names an address in its question, and that stays.
+
+REQ: OBS-007, OBS-003.

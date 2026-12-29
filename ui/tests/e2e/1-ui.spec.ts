@@ -2619,6 +2619,8 @@ test('flt_010 schedules are edited from the UI', async () => {
   await page.getByRole('group', { name: 'Schedules' }).getByLabel('ui-bedtime').check();
   await page.getByRole('button', { name: 'Check', exact: true }).click();
   await page.getByRole('button', { name: 'Apply' }).click();
+  // Saved before the page is reloaded: a reload cuts off a request that is still on its way.
+  await expect(g).toContainText('overrides the file');
   const card = page.getByTestId('group-card').filter({ hasText: 'ipv6only' });
   await expect(async () => {
     await page.reload();
@@ -2670,6 +2672,8 @@ test('ups_007 a group picks its upstream group from the UI', async () => {
   await page.getByLabel('Upstream servers').selectOption('router');
   await page.getByRole('button', { name: 'Check' }).click();
   await page.getByRole('button', { name: 'Apply' }).click();
+  // Saved before the page is reloaded: a reload cuts off a request that is still on its way.
+  await expect(g).toContainText('overrides the file');
   const card = page.getByTestId('group-card').filter({ hasText: 'ipv6only' });
   await expect(async () => {
     await page.reload();

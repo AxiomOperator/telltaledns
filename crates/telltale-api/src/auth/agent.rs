@@ -412,6 +412,66 @@ pub fn required(method: &Method, path: &str) -> Need {
     Need::Forbidden
 }
 
+/// REQ: AGT-007, AGT-009 (ADR-341) — whether `method path` is a change that `[agents] require_approval`
+/// has a person approve: every configuration change, and what acts on the cluster or its upstreams (pins,
+/// rollouts, updates, drills, failover tests). Not what an agent may do at once over MCP too (pause
+/// blocking, flush the cache, maintenance, notes, acknowledging), nor a check, nor the end of a drill
+/// or a test, nor a DHCP host's leases.
+pub fn needs_approval(method: &Method, path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    let Need::Scope(scope) = required(method, path) else {
+        return false;
+    };
+    let p = path.trim_end_matches('/');
+    let post = *method == Method::POST;
+    let changes_nothing = post
+        && (p.starts_with("/api/v1/checks/")
+            || list_now_path(p, "check")
+            || (p.starts_with("/api/v1/alerts/destinations/") && p.ends_with("/test")));
+    let ends = *method == Method::DELETE && (drill_path(p) || failover_test_path(p));
+    (scope.starts_with("config:write:")
+        || matches!(
+            scope,
+            "cluster:admin" | "cluster:upgrade" | "ops:drill" | "ops:failover_test"
+        ))
+        && !changes_nothing
+        && !ends
+}
+
+/// The routes of [`needs_approval`] that have no dry run, and so would make the change.
+fn ignores_dry_run(path: &str) -> bool {
+    matches!(
+        path.trim_end_matches('/'),
+        "/api/v1/cluster/rollout/promote" | "/api/v1/cluster/rollout/abort"
+    )
+}
+
+/// REQ: AGT-007 (ADR-341) — with `[agents] require_approval`, a change an agent sends to the REST API
+/// itself is refused: a person sees and approves only plans. The MCP server's own calls don't come here (it
+/// asks for the approval), and a dry run changes nothing.
+pub fn check_approval(
+    policy: &Policy,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+) -> Result<(), Problem> {
+    if !policy.require_approval() || !needs_approval(method, path) {
+        return Ok(());
+    }
+    // The route itself refuses the parameter given twice, or any value but `true` and `false`.
+    let dry = query.is_some_and(|q| q.split('&').any(|kv| kv == "dryRun=true"));
+    if dry && !ignores_dry_run(path) {
+        return Ok(());
+    }
+    Err(Problem::new(
+        Code::Forbidden,
+        "a person has to approve what agents change here ([agents] require_approval), and only a plan can be approved",
+    )
+    .hint("Make the change as a plan over MCP (a `plan_` tool, then `apply_plan` once an operator approved it). With ?dryRun=true a configuration change is only previewed."))
+}
+
 /// REQ: OBS-034 — `/api/v1/clients/{id}/timeline`.
 fn timeline_path(p: &str) -> bool {
     p.strip_prefix("/api/v1/clients/")
@@ -954,6 +1014,80 @@ mod tests {
         );
         assert!(!oauth_scope("dhcp:push"));
         assert!(SCOPES.iter().any(|(n, ..)| *n == "dhcp:push"));
+    }
+
+    /// REQ: AGT-007, AGT-009 (ADR-341) — with `require_approval`, an agent's own REST call changes nothing a
+    /// person would have to approve as a plan: checked over every operation of the API's description. A dry
+    /// run is let through only where the route has one.
+    #[test]
+    fn agt_007_a_change_without_a_plan_is_refused_when_approval_is_on() {
+        use utoipa::OpenApi as _;
+        let policy = Policy::default();
+        let doc = serde_json::to_value(crate::ApiDoc::openapi()).unwrap();
+        let (mut guarded, mut at_once) = (0, Vec::new());
+        policy.set_require_approval(true);
+        for (template, ops) in doc["paths"].as_object().unwrap() {
+            let path = template.replace(['{', '}'], "");
+            for (verb, op) in ops.as_object().unwrap() {
+                let Ok(method) = verb.to_uppercase().parse::<Method>() else {
+                    continue;
+                };
+                let Need::Scope(scope) = required(&method, &path) else {
+                    continue;
+                };
+                if method == Method::GET {
+                    assert!(check_approval(&policy, &method, &path, None).is_ok());
+                    continue;
+                }
+                let plain = check_approval(&policy, &method, &path, None);
+                if !needs_approval(&method, &path) {
+                    assert!(plain.is_ok(), "{method} {path}");
+                    at_once.push(format!("{method} {template} {scope}"));
+                    continue;
+                }
+                guarded += 1;
+                assert_eq!(plain.unwrap_err().code, Code::Forbidden, "{method} {path}");
+                let has_dry_run = op["parameters"]
+                    .as_array()
+                    .is_some_and(|ps| ps.iter().any(|p| p["name"] == "dryRun"));
+                for (query, passes) in [
+                    ("dryRun=true", has_dry_run),
+                    ("a=b&dryRun=true", has_dry_run),
+                    ("dryRun=false", false),
+                    ("dryRun", false),
+                    ("xdryRun=true", false),
+                ] {
+                    assert_eq!(
+                        check_approval(&policy, &method, &path, Some(query)).is_ok(),
+                        passes,
+                        "{method} {path}?{query}"
+                    );
+                }
+            }
+        }
+        assert!(guarded > 20, "{guarded}");
+        // What stays at once is a check, a read, or what the MCP server does at once too.
+        at_once.sort();
+        for op in &at_once {
+            let known = [
+                "/api/v1/checks/",
+                "/check config:write:lists",
+                "/test config:write:alerts",
+                "/api/v1/simulate querylog:read",
+                " dhcp:push",
+                " ops:cache",
+                " ops:pause",
+                " ops:anomalies",
+                " ops:annotate",
+                " ops:maintenance",
+            ];
+            let ends = op.starts_with("DELETE ")
+                && (op.ends_with(" ops:drill") || op.ends_with(" ops:failover_test"));
+            assert!(ends || known.iter().any(|k| op.contains(k)), "{op}");
+        }
+
+        policy.set_require_approval(false);
+        assert!(check_approval(&policy, &Method::DELETE, "/api/v1/lists/ads", None).is_ok());
     }
 
     /// REQ: T8.2, API-010, AGT-004 (ADR-248) — each way in is refused: another scope, a switched-off
