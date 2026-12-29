@@ -1373,6 +1373,34 @@ async fn udp_exchange(addr: SocketAddr, query: &[u8], id: u16) -> Result<Vec<u8>
 mod tests {
     use super::*;
 
+    /// REQ: UPS-009, NFR-001 (ADR-331) — after a change of address, the check for a route (system calls) is
+    /// made once for each turn and lookup result, and not for every query.
+    #[tokio::test]
+    async fn ups_009_the_next_address_is_chosen_once() {
+        let ip = |n: u8| std::net::IpAddr::from([127, 0, 0, n]);
+        let at = |n: u8| SocketAddr::new(ip(n), 53);
+        let bootstrap = Arc::new(Bootstrap::new(Vec::new()));
+        bootstrap.remember("dns.example", vec![ip(1), ip(2), ip(3)]);
+        let t = Target {
+            host: Host::Name("dns.example".into()),
+            port: 53,
+            bootstrap: Some(Arc::clone(&bootstrap)),
+            turn: AtomicUsize::new(0),
+            failures: AtomicU32::new(0),
+            chosen: parking_lot::Mutex::default(),
+        };
+        assert_eq!(t.addr().await.unwrap(), at(1));
+        t.turn.store(1, Ordering::Relaxed);
+        assert_eq!(t.addr().await.unwrap(), at(2));
+        // An address no lookup gave: it comes back only from what was chosen before.
+        t.chosen.lock().as_mut().unwrap().addr = at(9);
+        assert_eq!(t.addr().await.unwrap(), at(9), "not chosen again");
+        t.turn.store(2, Ordering::Relaxed);
+        assert_eq!(t.addr().await.unwrap(), at(3), "another turn");
+        bootstrap.remember("dns.example", vec![ip(4), ip(5)]);
+        assert_eq!(t.addr().await.unwrap(), at(4), "another lookup result");
+    }
+
     /// REQ: DNS-015 (T7.23) — the substitute ECS option (RFC 7871 §6): family, prefix, scope
     /// 0, the address cut to the prefix; appended to the query's OPT with the right length.
     #[test]

@@ -1814,7 +1814,7 @@ fn dns_023_saved_names_are_applied_at_start_whatever_their_age() {
 }
 
 // REQ: DNS-023 — a table a valid configuration makes is one the peers take: as many groups as there can
-// be, and zones that follow one whose names fill the budget.
+// be, zones that follow one whose names fill the budget, and more zones than fit.
 #[test]
 fn dns_023_what_is_sent_is_within_what_is_taken() {
     use telltale_policy::{ClusterName, ClusterTarget, ZoneKey};
@@ -1837,6 +1837,15 @@ fn dns_023_what_is_sent_is_within_what_is_taken() {
     let (zones, dropped) = gateway::to_wire_names(&tables);
     assert!(dropped > 0 && !zones[0].names.is_empty());
     assert_eq!(gateway::from_wire_names(&zones).unwrap().len(), 20);
+
+    // Zones that are too many bytes without any name: those that fit are sent, and still taken.
+    let groups: Vec<String> = (0..60).map(|g| format!("a-longer-group-{g}")).collect();
+    let tables: Vec<_> = (0..500)
+        .map(|z| (ZoneKey::new(&format!("z{z}.example"), &groups), Vec::new()))
+        .collect();
+    let (zones, _) = gateway::to_wire_names(&tables);
+    assert!(!zones.is_empty() && zones.len() < 500);
+    assert_eq!(gateway::from_wire_names(&zones).unwrap().len(), zones.len());
 }
 
 // REQ: FLT-017 — the history stays within what a peer takes: the addresses given up longest ago go.
@@ -1853,9 +1862,17 @@ fn flt_017_the_history_is_bounded() {
         .map(|n| (ip(n), vec![interval(Some(n as u64 + 2))]))
         .collect();
     h.insert(ip(0), vec![interval(None)]);
-    trim_history(&mut h);
+    let mut m = Model::with_history(h);
+    let now = MAX_HISTORY as u64 + 20;
+    m.build(
+        &KubernetesConfig::default(),
+        &|_| true,
+        &mut HashSet::new(),
+        now,
+    );
+    let h = m.history;
     assert_eq!(h.len(), MAX_HISTORY);
-    assert!(h.contains_key(&ip(0)), "still held");
+    assert!(h.contains_key(&ip(0)), "held until now");
     assert!(!h.contains_key(&ip(1)) && !h.contains_key(&ip(10)));
     assert!(h.contains_key(&ip(11)));
     let table = WorkloadTable::new(Vec::new()).with_history(h);

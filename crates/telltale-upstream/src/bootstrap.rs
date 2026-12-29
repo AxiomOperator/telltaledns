@@ -81,6 +81,13 @@ impl Bootstrap {
         Self::new(parse_resolv_conf(&text, exclude))
     }
 
+    /// A lookup result, as if a server had given it.
+    #[cfg(test)]
+    pub(crate) fn remember(&self, host: &str, ips: Vec<IpAddr>) {
+        let until = Instant::now() + Duration::from_secs(60);
+        self.cache.lock().insert(host.to_owned(), (ips, until));
+    }
+
     pub fn servers(&self) -> &[SocketAddr] {
         &self.servers
     }
