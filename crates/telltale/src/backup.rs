@@ -748,7 +748,9 @@ fn restore_staged(
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut f = opts.open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        io::copy(r, &mut f).map_err(|e| format!("{}: {e}", p.display()))?;
+        io::copy(r, &mut f)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("{}: {e}", p.display()))?;
         staged.push(path.to_owned());
         Ok(())
     })?;
@@ -764,12 +766,21 @@ fn restore_staged(
         use std::os::unix::fs::MetadataExt;
         fs::metadata(data_dir).ok().map(|md| (md.uid(), md.gid()))
     };
+    // REQ: API-007 — a database's write-ahead log belongs to the file it was written
+    // for: left beside the restored one, SQLite replays it over that at the next start, which
+    // undoes the restore. A stop leaves one too, not only a crash. They go before anything is
+    // moved in, so no restored database is ever beside an old log.
+    for path in staged.iter().filter(|p| is_database(p)) {
+        remove_sidecars(&target(path))?;
+    }
+    let mut dirs = std::collections::BTreeSet::new();
     for path in &staged {
         let to = target(path);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         let from = stage.join(path);
+        dirs.extend(to.parent().map(Path::to_path_buf));
         #[cfg(unix)]
         if let Some((uid, gid)) = owner {
             let _ = std::os::unix::fs::chown(&from, Some(uid), Some(gid));
@@ -785,7 +796,35 @@ fn restore_staged(
             )?;
         }
     }
+    // The renames reach the disk too (the files did as they were staged).
+    #[cfg(unix)]
+    for d in dirs {
+        File::open(&d)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("{}: {e}", d.display()))?;
+    }
     Ok(staged.len())
+}
+
+/// Whether an archive path is one of the SQLite databases (`data/state.db`, `data/rollups.db`).
+fn is_database(path: &str) -> bool {
+    path.starts_with("data/") && Path::new(path).extension().is_some_and(|e| e == "db")
+}
+
+/// Removes what SQLite keeps beside the database `db`: its write-ahead log, that log's index, and
+/// a rollback journal.
+fn remove_sidecars(db: &Path) -> Result<(), String> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut p = db.as_os_str().to_owned();
+        p.push(suffix);
+        let p = PathBuf::from(p);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    Ok(())
 }
 
 /// REQ: API-007 — cross-filesystem restore helper: creates a fresh `0o600` sibling temp file
@@ -825,7 +864,8 @@ fn copy_atomic_0600(
     let res = (|| -> Result<(), String> {
         let mut src = File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
         io::copy(&mut src, &mut dst).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        dst.flush().map_err(|e| format!("{}: {e}", tmp.display()))?;
+        dst.sync_all()
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
         drop(dst);
         #[cfg(unix)]
         if let Some((uid, gid)) = owner {

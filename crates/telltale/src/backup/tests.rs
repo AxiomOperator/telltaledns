@@ -337,3 +337,62 @@ fn api_007_restore_trusts_only_plain_recorded_directories() {
         assert!(e.contains("--data-dir"), "{bad}: {e}");
     }
 }
+
+/// REQ: API-007 — a restore over a data directory whose databases still have their
+/// write-ahead logs (a stopped or killed node leaves them) gives the backed-up contents: the old
+/// logs are not replayed over them, and none is left behind.
+#[test]
+fn api_007_a_restore_is_not_undone_by_a_leftover_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (files, cfg) = node(tmp.path());
+    let out = tmp.path().join("b.ttbk");
+    create(&files, &cfg, false, &out).unwrap();
+
+    // The node goes on: changes that are only in the logs, as after `kill -9`.
+    let data = tmp.path().join("data");
+    let crashed = tmp.path().join("crashed");
+    fs::create_dir_all(&crashed).unwrap();
+    for (db, change) in [
+        ("state.db", "INSERT INTO users VALUES ('later')"),
+        ("rollups.db", "INSERT INTO rollup_hour VALUES (2)"),
+    ] {
+        let conn = rusqlite::Connection::open(data.join(db)).unwrap();
+        conn.execute_batch(&format!("PRAGMA journal_mode = WAL; {change};"))
+            .unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let name = format!("{db}{suffix}");
+            fs::copy(data.join(&name), crashed.join(&name)).unwrap();
+        }
+        fs::write(crashed.join(format!("{db}-journal")), b"old").unwrap();
+    }
+    fs::write(crashed.join("other.db-wal"), b"not ours").unwrap();
+
+    let etc = tmp.path().join("etc2");
+    restore(&out, Some(&crashed), Some(&etc), true).unwrap();
+    for db in ["state.db", "rollups.db"] {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            assert!(
+                !crashed.join(format!("{db}{suffix}")).exists(),
+                "{db}{suffix}"
+            );
+        }
+    }
+    assert!(
+        crashed.join("other.db-wal").exists(),
+        "only what was restored"
+    );
+    let count = |db: &str, table: &str| -> i64 {
+        rusqlite::Connection::open(crashed.join(db))
+            .unwrap()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        (
+            count("state.db", "users"),
+            count("rollups.db", "rollup_hour")
+        ),
+        (1, 1),
+        "the backup's rows only"
+    );
+}
