@@ -171,6 +171,13 @@ pub(crate) fn start(cfg: &telltale_config::Config) -> Option<std::sync::Arc<Tap>
         return None;
     }
     info!(sample_every = d.sample_every, "dnstap output started");
+    // REQ: OBS-007, OBS-003 — its copies are the DNS messages themselves.
+    if cfg.telemetry.qlog.privacy_level > 0 {
+        warn!(
+            privacy_level = cfg.telemetry.qlog.privacy_level,
+            "dnstap sends full query names and client addresses: the privacy level doesn't apply to it"
+        );
+    }
     let tap = std::sync::Arc::new(Tap {
         every: u64::from(d.sample_every.max(1)),
         seen: AtomicU64::new(0),

@@ -1164,12 +1164,10 @@ fn obs_015_the_writer_reports_failing_after_two_blocks_in_a_row() {
         stats.failing_now().is_some(),
         "less than a minute since the last failure"
     );
-    let later = failing::now_ms() + 61_000;
-    assert_eq!(
-        stats.failing(later),
-        None,
-        "a minute after it, with a block written since"
-    );
+    // The writer counts the block just before it notes that writing works again.
+    wait_until("a minute after it, with a block written since", || {
+        stats.failing(failing::now_ms() + 61_000).is_none()
+    });
     assert_eq!(count(&stats.rows_dropped), 2);
     drop(b);
     assert_eq!(on_disk(tmp.path()), vec![want[2].clone()]);

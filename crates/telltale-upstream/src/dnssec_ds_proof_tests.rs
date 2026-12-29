@@ -773,3 +773,64 @@ fn dns_011_a_one_label_soa_owner_is_no_hint() {
         "two labels"
     );
 }
+
+/// REQ: DNS-011 (RFC 5155 §9.2) — a name denied by an Opt-Out range may exist unsigned: the denial is insecure
+/// (no AD). The same range without the flag, a NODATA at a name with its own NSEC3, and an answer with
+/// the record stay secure.
+#[test]
+fn dns_011_a_denial_by_opt_out_is_not_authenticated() {
+    let gone = "gone.example.org.";
+    let q = Question {
+        name: telltale_proto::NameBuf::from_presentation(gone).unwrap(),
+        qtype: 1,
+        qclass: 1,
+        dnssec_ok: true,
+        checking_disabled: false,
+        client_subnet: 0,
+    };
+    let judged = |authorities: Vec<Record>, answers: Vec<Record>| {
+        let mut m = nodata(authorities);
+        m.metadata.response_code = ResponseCode::NXDomain;
+        m.answers = answers;
+        let v = finish(m, Verdict::Secure, &q, &name(gone), (true, true), (1, 1)).unwrap();
+        let ad = v.bytes[3] & 0x20 != 0;
+        assert_eq!(ad, v.verdict == Verdict::Secure);
+        v.verdict
+    };
+    let secure_soa = soa("org.", Proof::Secure);
+    let encloser = matching("org.", "org.", APEX);
+    // The next closer name is `example.org.`: it is what the range has to cover.
+    let denial = |opt_out: bool| {
+        let hash = h("example.org.");
+        let range = nsec3(
+            "org.",
+            &step(&hash, false),
+            step(&hash, true),
+            opt_out,
+            &[NS],
+        );
+        vec![secure_soa.clone(), encloser.clone(), range]
+    };
+    assert_eq!(judged(denial(true), vec![]), Verdict::Insecure);
+    assert_eq!(judged(denial(false), vec![]), Verdict::Secure);
+    let own = vec![secure_soa.clone(), matching("org.", gone, &[RRSIG])];
+    assert_eq!(judged(own, vec![]), Verdict::Secure, "the name's own NSEC3");
+    let cname = |to: &str| {
+        let data = RData::CNAME(hickory_net::proto::rr::rdata::CNAME(name(to)));
+        let mut r = Record::from_rdata(name(gone), 300, data);
+        r.proof = Proof::Secure;
+        r
+    };
+    assert_eq!(
+        judged(denial(true), vec![cname("www.example.org.")]),
+        Verdict::Insecure,
+        "the end of a CNAME chain"
+    );
+    let mut a = Record::from_rdata(
+        name(gone),
+        300,
+        RData::A(std::net::Ipv4Addr::LOCALHOST.into()),
+    );
+    a.proof = Proof::Secure;
+    assert_eq!(judged(denial(true), vec![a]), Verdict::Secure, "an answer");
+}

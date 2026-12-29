@@ -2004,11 +2004,12 @@ async fn dns_011_offline_cname_chain_across_opt_out_unsigned_zones_is_insecure()
 }
 
 /// REQ: DNS-011 (ADR-184) — what the validation library makes of an Opt-Out DS denial: an
-/// ordinary secure NODATA (not the insecure proof of RFC 5155 §9.2). The unsigned-zone proof is
-/// built around that; if a library upgrade changes it, this test fails and the proof needs
-/// another look.
+/// ordinary response whose records all validate. The unsigned-zone proof is built around that; if a
+/// library upgrade makes it an error (as it does with denials it can't prove secure), there is no
+/// answer to serve, this test fails, and the proof needs another look. Clients get it without AD
+/// (RFC 5155 §9.2: the span may leave out an unsigned delegation).
 #[tokio::test]
-async fn dns_011_offline_hickory_opt_out_ds_denial_is_secure() {
+async fn dns_011_offline_hickory_opt_out_ds_denial_is_answered_without_ad() {
     let (v, g, _, _, _dir) = setup(true).await;
     let r = v
         .resolve(
@@ -2022,9 +2023,10 @@ async fn dns_011_offline_hickory_opt_out_ds_denial_is_secure() {
         .unwrap();
     assert_eq!(
         (r.verdict, rcode(&r.bytes)),
-        (Verdict::Secure, telltale_proto::rcode::NOERROR),
+        (Verdict::Insecure, telltale_proto::rcode::NOERROR),
         "u.t. DS"
     );
+    assert!(!telltale_proto::Header::parse(&r.bytes).unwrap().flags.ad());
     assert_eq!(
         telltale_proto::summarize(&r.bytes).unwrap().answers,
         0,
@@ -3590,7 +3592,7 @@ async fn dns_011_offline_cname_answers_that_reach_the_question_keep_their_verdic
 #[tokio::test]
 async fn dns_011_offline_answer_needs_the_asked_type_or_its_own_denial() {
     use RecordType::{A, CNAME, SOA};
-    use Verdict::{Bogus, Indeterminate, Secure};
+    use Verdict::{Bogus, Indeterminate, Insecure, Secure};
     use telltale_proto::rcode::{NOERROR, NXDOMAIN};
     let budget = Duration::from_secs(5);
     let z = Arc::new(zone());
@@ -3616,12 +3618,13 @@ async fn dns_011_offline_answer_needs_the_asked_type_or_its_own_denial() {
             Some((NOERROR, false, records(&[("z3.s.t.", SOA)]))),
         ),
         (
+            // `t.` is signed with Opt-Out: its denial may leave out an unsigned `nope.t.` (RFC 5155 §9.2).
             "b: a name that doesn't exist",
             "nope.t",
             tampering::NONE,
-            Secure,
+            Insecure,
             0,
-            Some((NXDOMAIN, true, Vec::new())),
+            Some((NXDOMAIN, false, Vec::new())),
         ),
         (
             "b: the same, with the zone's SOA in the answer section",

@@ -377,6 +377,9 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
 - **Signed and valid:** the answer carries AD, for clients that ask (DO or AD set), whichever
   client asked for the name first.
 - **Unsigned:** it's answered as usual, without AD.
+- **"No such name" from an Opt-Out range:** zones like `.com` leave their unsigned domains out of
+  the signed proof (NSEC3 Opt-Out). A denial that rests on such a range can't rule out an unsigned
+  domain, so it is answered without AD (RFC 5155 §9.2) and counts as insecure.
 - **The AD bit:** with validation on, only answers validated here carry AD; any other answer (a
   name in a zone proven unsigned, one whose validation left nothing to serve, a client that
   sets CD, a name under a negative trust anchor) never does, whatever the upstream set. With

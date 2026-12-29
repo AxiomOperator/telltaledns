@@ -235,7 +235,7 @@ bot_token_file = "/run/secrets/telegram-bot-token"</code></pre>
 
 <section id="export">
   <h2>Send events and traces elsewhere</h2>
-  <p class="muted"><code>[[telemetry.sink]]</code> network and <code>stdout</code> sinks reload live with no restart (configure them in <b>Settings → Audit &amp; logs → External log shipping &amp; SIEM</b>, via the API, or in config files); OTLP metrics/traces and dnstap are read at startup. Event sinks and traces follow the query log's privacy level (names hashed at 1, no client addresses at 2, query sink events suppressed at 3).</p>
+  <p class="muted"><code>[[telemetry.sink]]</code> network and <code>stdout</code> sinks reload live with no restart (configure them in <b>Settings → Audit &amp; logs → External log shipping &amp; SIEM</b>, via the API, or in config files); OTLP metrics/traces and dnstap are read at startup. Event sinks and traces follow the query log's privacy level (names hashed at 1, no client addresses at 2, query sink events suppressed at 3). dnstap doesn't: it carries the DNS messages themselves, with full names and addresses.</p>
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>You want</th><th>Use</th><th>Goes to</th></tr></thead>
     <tbody>

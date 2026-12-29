@@ -1788,6 +1788,11 @@ fn finish(
     by: (u16, u8),
 ) -> Result<Validated, ResolveError> {
     let (client_do, client_ad) = client;
+    let verdict = if verdict == Verdict::Secure && denied_by_opt_out(&message, name) {
+        Verdict::Insecure
+    } else {
+        verdict
+    };
     // Before DNSSEC records are stripped: why a bogus answer failed.
     let ede = if verdict == Verdict::Bogus {
         message
@@ -3280,6 +3285,57 @@ fn denies_ds_by_opt_out(authorities: &[Record], apex: &Name) -> bool {
         && set.records.iter().any(|(owner, n)| {
             n.opt_out() && hash_range_covers(owner, n.next_hashed_owner_name(), &target)
         })
+}
+
+/// REQ: DNS-011 (RFC 5155 §9.2) — `m`, a validated answer for `name`, denies the name its CNAMEs end in (or
+/// `name`) by a closest encloser proof whose NSEC3 for the next closer name has the Opt-Out flag. Such
+/// a range leaves out unsigned delegations: the name may exist, so the denial isn't authenticated.
+fn denied_by_opt_out(m: &Message, name: &Name) -> bool {
+    let Some(end) = chain_end(m, name) else {
+        return false;
+    };
+    if m.answers.iter().any(|r| r.name == *end) {
+        return false;
+    }
+    let mut set = Vec::new();
+    for r in &m.authorities {
+        if let RData::DNSSEC(DNSSECRData::NSEC3(n)) = &r.data
+            && r.proof == Proof::Secure
+            && n.iterations() <= MAX_NSEC3_ITERATIONS
+            && r.name.base_name().zone_of(end)
+            && let Some(owner) = r.name.iter().next().and_then(base32hex_decode)
+        {
+            set.push((r.name.base_name(), owner, n));
+        }
+    }
+    // The usual answer has no such range: nothing is hashed for it.
+    if !set.iter().any(|(_, _, n)| n.opt_out()) {
+        return false;
+    }
+    let Some((zone, _, params)) = set.first() else {
+        return false;
+    };
+    // From the name up: the first ancestor with an NSEC3 of its own is the closest encloser, and the
+    // name hashed before it the next closer one.
+    let mut next_closer: Option<Vec<u8>> = None;
+    let mut at = end.clone();
+    loop {
+        let Some(hash) = nsec3_hash(params, &at) else {
+            return false;
+        };
+        if set.iter().any(|(_, owner, _)| *owner == hash) {
+            return next_closer.is_some_and(|h| {
+                set.iter().any(|(_, owner, n)| {
+                    n.opt_out() && hash_range_covers(owner, n.next_hashed_owner_name(), &h)
+                })
+            });
+        }
+        if at == *zone || at.is_root() {
+            return false;
+        }
+        next_closer = Some(hash);
+        at = at.base_name();
+    }
 }
 
 /// REQ: DNS-011 (ADR-184) — the most NSEC3 iterations the proof hashes with (RFC 9276 §3.2): a
