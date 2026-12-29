@@ -6,33 +6,57 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
-use telltale_proto::{NameBuf, Section, records, rtype, summarize};
+use telltale_proto::{NameBuf, Section, rcode, records, rtype, summarize};
 use tokio::net::UdpSocket;
 
+use crate::opening::Opening;
 use crate::upstream::{ExchangeError, Question, encode_query_with, matches_query};
 
 const MIN_TTL: u32 = 60;
 const MAX_TTL: u32 = 3600;
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// REQ: UPS-009 (ADR-331) — how long a server may take before the next one is asked as well.
+const NEXT_AFTER: Duration = Duration::from_millis(300);
+/// The longest a whole lookup may take, more than its servers can.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(30);
+
+type Cache = HashMap<String, (Vec<IpAddr>, Instant)>;
 
 /// Resolves upstream hostnames via plain DNS to a fixed set of servers.
-#[derive(Debug)]
+///
+/// REQ: UPS-009 (ADR-331) — a lookup runs in a task of its own, shared by the queries that need
+/// it, so one that takes longer than a query still serves the next. It asks the servers in
+/// their order, the next one as soon as one fails or takes longer than `NEXT_AFTER`.
 pub struct Bootstrap {
-    servers: Vec<SocketAddr>,
+    servers: Arc<[SocketAddr]>,
     /// REQ: UPS-009 (ADR-192) — whether lookups carry the loop-detection option.
     loop_tag: bool,
-    cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    cache: Arc<Mutex<Cache>>,
+    /// The lookups in progress, by name (the few names of the configuration).
+    lookups: Mutex<HashMap<String, Arc<Opening<Vec<IpAddr>>>>>,
+}
+
+impl std::fmt::Debug for Bootstrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bootstrap")
+            .field("servers", &self.servers)
+            .field("loop_tag", &self.loop_tag)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Bootstrap {
     pub fn new(servers: Vec<SocketAddr>) -> Self {
         Self {
-            servers,
+            servers: servers.into(),
             loop_tag: true,
-            cache: Mutex::new(HashMap::new()),
+            cache: Arc::default(),
+            lookups: Mutex::default(),
         }
     }
 
@@ -69,70 +93,108 @@ impl Bootstrap {
             return Ok(ips.clone());
         }
         let name = NameBuf::from_presentation(host).map_err(|_| ExchangeError::Unresolved)?;
-        let mut ips = Vec::new();
-        let mut ttl = MAX_TTL;
-        for qtype in [rtype::A, rtype::AAAA] {
-            if let Ok((found, t)) = self.query(name, qtype).await {
-                ips.extend(found);
-                ttl = ttl.min(t);
-            }
-        }
-        if ips.is_empty() {
-            return Err(ExchangeError::Unresolved);
-        }
-        let ttl = Duration::from_secs(u64::from(ttl.clamp(MIN_TTL, MAX_TTL)));
-        self.cache
-            .lock()
-            .insert(host.to_owned(), (ips.clone(), Instant::now() + ttl));
-        Ok(ips)
+        let lookup = Arc::clone(self.lookups.lock().entry(host.to_owned()).or_default());
+        let (servers, loop_tag) = (Arc::clone(&self.servers), self.loop_tag);
+        let (cache, host) = (Arc::clone(&self.cache), host.to_owned());
+        lookup
+            .join(LOOKUP_LIMIT, async move {
+                let (v4, v6) = tokio::join!(
+                    query(&servers, loop_tag, name, rtype::A),
+                    query(&servers, loop_tag, name, rtype::AAAA)
+                );
+                let mut ips = Vec::new();
+                let mut ttl = MAX_TTL;
+                for (found, t) in [v4, v6].into_iter().flatten() {
+                    ips.extend(found);
+                    ttl = ttl.min(t);
+                }
+                if ips.is_empty() {
+                    return Err(ExchangeError::Unresolved);
+                }
+                let ttl = Duration::from_secs(u64::from(ttl.clamp(MIN_TTL, MAX_TTL)));
+                cache
+                    .lock()
+                    .insert(host, (ips.clone(), Instant::now() + ttl));
+                Ok(ips)
+            })
+            .await
     }
+}
 
-    async fn query(&self, name: NameBuf, qtype: u16) -> Result<(Vec<IpAddr>, u32), ExchangeError> {
-        let q = Question {
-            name,
-            qtype,
-            qclass: 1,
-            dnssec_ok: false,
-            checking_disabled: false,
-            client_subnet: 0,
-        };
-        for &server in &self.servers {
-            let id: u16 = rand::random();
-            let mut buf = [0u8; 512];
-            // REQ: UPS-009 (ADR-192) — with the loop tag unless these servers go without it.
-            let Some(len) = encode_query_with(&q, id, &mut buf, &[], self.loop_tag) else {
-                continue;
-            };
-            let Ok(Ok(resp)) =
-                tokio::time::timeout(TIMEOUT, udp_query(server, &buf[..len], id)).await
-            else {
-                continue;
-            };
-            let mut ips = Vec::new();
-            let mut ttl = MAX_TTL;
-            if let Ok(iter) = records(&resp) {
-                for r in iter.flatten() {
-                    if r.section != Section::Answer {
-                        continue;
-                    }
-                    let rd = r.rdata(&resp);
-                    let ip = match (r.rtype, rd.len()) {
-                        (rtype::A, 4) => IpAddr::V4(Ipv4Addr::new(rd[0], rd[1], rd[2], rd[3])),
-                        (rtype::AAAA, 16) => {
-                            let mut o = [0u8; 16];
-                            o.copy_from_slice(rd);
-                            IpAddr::V6(Ipv6Addr::from(o))
-                        }
-                        _ => continue,
-                    };
-                    ips.push(ip);
-                    ttl = ttl.min(r.ttl);
+/// The addresses of `name` from the first of `servers` that has an answer, and their TTL.
+async fn query(
+    servers: &[SocketAddr],
+    loop_tag: bool,
+    name: NameBuf,
+    qtype: u16,
+) -> Option<(Vec<IpAddr>, u32)> {
+    let mut rest = servers.iter();
+    let mut waiting = FuturesUnordered::new();
+    loop {
+        if let Some(&server) = rest.next() {
+            waiting.push(ask(server, loop_tag, name, qtype));
+        } else if waiting.is_empty() {
+            return None;
+        }
+        tokio::select! {
+            Some(answer) = waiting.next() => {
+                if answer.is_some() {
+                    return answer;
                 }
             }
-            return Ok((ips, ttl));
+            () = tokio::time::sleep(NEXT_AFTER), if rest.len() > 0 => {}
         }
-        Err(ExchangeError::Unresolved)
     }
+}
+
+/// One server's answer, if it gives a usable one in time. One that can't answer (SERVFAIL,
+/// REFUSED) leaves the question to the others.
+async fn ask(
+    server: SocketAddr,
+    loop_tag: bool,
+    name: NameBuf,
+    qtype: u16,
+) -> Option<(Vec<IpAddr>, u32)> {
+    let q = Question {
+        name,
+        qtype,
+        qclass: 1,
+        dnssec_ok: false,
+        checking_disabled: false,
+        client_subnet: 0,
+    };
+    let id: u16 = rand::random();
+    let mut buf = [0u8; 512];
+    // REQ: UPS-009 (ADR-192) — with the loop tag unless these servers go without it.
+    let len = encode_query_with(&q, id, &mut buf, &[], loop_tag)?;
+    let resp = tokio::time::timeout(TIMEOUT, udp_query(server, &buf[..len], id))
+        .await
+        .ok()?
+        .ok()?;
+    let code = summarize(&resp).ok()?.rcode;
+    if !matches!(code, rcode::NOERROR | rcode::NXDOMAIN) {
+        return None;
+    }
+    let mut ips = Vec::new();
+    let mut ttl = MAX_TTL;
+    for r in records(&resp).ok()?.flatten() {
+        if r.section != Section::Answer {
+            continue;
+        }
+        let rd = r.rdata(&resp);
+        let ip = match (r.rtype, rd.len()) {
+            (rtype::A, 4) => IpAddr::V4(Ipv4Addr::new(rd[0], rd[1], rd[2], rd[3])),
+            (rtype::AAAA, 16) => {
+                let mut o = [0u8; 16];
+                o.copy_from_slice(rd);
+                IpAddr::V6(Ipv6Addr::from(o))
+            }
+            _ => continue,
+        };
+        ips.push(ip);
+        ttl = ttl.min(r.ttl);
+    }
+    Some((ips, ttl))
 }
 
 async fn udp_query(server: SocketAddr, query: &[u8], id: u16) -> std::io::Result<Vec<u8>> {

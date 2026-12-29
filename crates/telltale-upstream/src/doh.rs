@@ -1,16 +1,21 @@
 //! DNS over HTTPS upstreams (RFC 8484) over HTTP/2.
 //!
 //! REQ: UPS-001, UPS-008 — one HTTP/2 connection per upstream multiplexes every in-flight
-//! query as its own stream; it is re-established on failure.
+//! query as its own stream; it is re-established on failure, and when it has gone silent.
 
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use h2::client::SendRequest;
 use http::{HeaderName, HeaderValue, Method, Request};
-use tokio::sync::Mutex;
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 
-use crate::conn::Connector;
+use crate::conn::{BoxIo, Connector, STALE};
+use crate::opening::{OPEN_LIMIT, Opening};
 use crate::upstream::ExchangeError;
 
 const DNS_MESSAGE: &str = "application/dns-message";
@@ -21,7 +26,86 @@ pub(crate) struct Doh {
     /// REQ: UPS-011 (T9.9) — GET with `?dns=` instead of POST.
     get: bool,
     headers: Vec<(HeaderName, HeaderValue)>,
-    sender: Mutex<Option<SendRequest<Bytes>>>,
+    /// Set by the task that opened it, so a connection whose query has gone is found too.
+    current: Arc<Mutex<Option<Session>>>,
+    opening: Opening<Session>,
+}
+
+/// How long a query waits before the connection is asked for a sign of life.
+const PING_AFTER: Duration = Duration::from_secs(1);
+/// How long the sign of life may take: until [`STALE`] after the query.
+const PING_ANSWER: Duration = STALE.saturating_sub(PING_AFTER);
+
+/// One HTTP/2 connection.
+#[derive(Clone)]
+struct Session {
+    send: SendRequest<Bytes>,
+    live: Arc<Live>,
+}
+
+/// REQ: UPS-001, UPS-008 (ADR-331) — whether a connection still answers.
+#[derive(Default)]
+struct Live {
+    /// Ended, or given up on.
+    dead: AtomicBool,
+    /// When the first query went out that nothing has been heard since.
+    waiting: Mutex<Option<Instant>>,
+    asked: Notify,
+}
+
+impl Live {
+    fn asked(&self) {
+        self.waiting.lock().get_or_insert_with(Instant::now);
+        self.asked.notify_one();
+    }
+
+    fn heard(&self) {
+        *self.waiting.lock() = None;
+    }
+}
+
+/// Runs one connection until it ends, or until it says nothing for [`STALE`] while a query
+/// waits: dropping it then ends the queries on it, which are sent again on a new one.
+async fn serve(mut conn: h2::client::Connection<BoxIo, Bytes>, live: Arc<Live>) {
+    let ping = conn.ping_pong();
+    tokio::select! {
+        _ = conn => {}
+        () = silence(ping, &live) => {
+            tracing::debug!("DoH: the connection went silent: closed");
+        }
+    }
+    live.dead.store(true, Ordering::Release);
+}
+
+/// REQ: UPS-001, UPS-008 (ADR-331) — ends when the connection has gone silent. A silently dropped
+/// connection (no FIN, no reset) would else be used until TCP gives up, many minutes later. A
+/// query that waits isn't proof, since the server may be slow with that name: after
+/// [`PING_AFTER`] an HTTP/2 PING is sent, and only silence to that as well, until [`STALE`]
+/// after the query, counts. Costs nothing while no query waits.
+async fn silence(ping: Option<h2::PingPong>, live: &Live) {
+    let Some(mut ping) = ping else {
+        return std::future::pending().await;
+    };
+    loop {
+        live.asked.notified().await;
+        tokio::time::sleep(PING_AFTER).await;
+        // Answered; a query sent since has left its own notice.
+        let Some(since) = *live.waiting.lock() else {
+            continue;
+        };
+        match tokio::time::timeout(PING_ANSWER, ping.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_)) => live.heard(),
+            // The connection is ending by itself.
+            Ok(Err(_)) => return std::future::pending().await,
+            Err(_) if *live.waiting.lock() == Some(since) => return,
+            // Answers, but none to the PING yet: no other can be sent before it.
+            Err(_) => {
+                if std::future::poll_fn(|cx| ping.poll_pong(cx)).await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for Doh {
@@ -66,41 +150,62 @@ impl Doh {
             uri: format!("https://{authority}{path}"),
             get,
             headers: hs,
-            sender: Mutex::new(None),
+            current: Arc::default(),
+            opening: Opening::default(),
         })
     }
 
-    async fn ready_sender(&self, fresh: bool) -> Result<SendRequest<Bytes>, ExchangeError> {
-        let mut guard = self.sender.lock().await;
-        if !fresh && let Some(s) = guard.as_ref() {
-            return Ok(s.clone());
+    /// The connection in use, or a new one if there is none or it has ended. `failed`: the one
+    /// a query just failed on, which isn't used again.
+    async fn session(&self, failed: Option<&Session>) -> Result<Session, ExchangeError> {
+        {
+            let mut current = self.current.lock();
+            let gone = |s: &Session| {
+                s.live.dead.load(Ordering::Acquire)
+                    || failed.is_some_and(|f| Arc::ptr_eq(&f.live, &s.live))
+            };
+            match current.as_ref() {
+                Some(s) if !gone(s) => return Ok(s.clone()),
+                _ => *current = None,
+            }
         }
-        let io = (self.connector)().await?;
-        let (send, conn) = h2::client::handshake(io).await.map_err(io_err)?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        *guard = Some(send.clone());
-        Ok(send)
+        // REQ: UPS-008, NFR-004 (ADR-331) — as the stream pool's: one at a time, in a task of
+        // its own, within a limit.
+        let (connector, slot) = (Arc::clone(&self.connector), Arc::clone(&self.current));
+        self.opening
+            .join(OPEN_LIMIT, async move {
+                let io = connector().await?;
+                let (send, conn) = h2::client::handshake(io).await.map_err(io_err)?;
+                let live = Arc::new(Live::default());
+                tokio::spawn(serve(conn, Arc::clone(&live)));
+                let s = Session { send, live };
+                *slot.lock() = Some(s.clone());
+                Ok(s)
+            })
+            .await
     }
 
     /// POSTs `query` (ID 0 per RFC 8484 §4.1) and returns the response body.
     pub(crate) async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>, ExchangeError> {
         let body = Bytes::copy_from_slice(query);
+        let mut failed = None;
         for attempt in 0..2 {
-            let sender = self.ready_sender(attempt > 0).await?;
-            match self.send(sender, body.clone()).await {
+            let session = self.session(failed.as_ref()).await?;
+            match self.send(&session, body.clone()).await {
                 Ok(v) => return Ok(v),
-                // A broken connection (GOAWAY, reset) gets one retry on a new one.
-                Err(SendError::Connection(_)) if attempt == 0 => {}
+                // A broken connection (GOAWAY, reset, silence) gets one retry on a new one.
+                Err(SendError::Connection(_)) if attempt == 0 => failed = Some(session),
                 Err(SendError::Connection(e) | SendError::Other(e)) => return Err(e),
             }
         }
         Err(io_err("DoH connection failed"))
     }
 
-    async fn send(&self, sender: SendRequest<Bytes>, body: Bytes) -> Result<Vec<u8>, SendError> {
-        let mut sender = sender
+    async fn send(&self, session: &Session, body: Bytes) -> Result<Vec<u8>, SendError> {
+        session.live.asked();
+        let mut sender = session
+            .send
+            .clone()
             .ready()
             .await
             .map_err(|e| SendError::Connection(io_err(e)))?;
@@ -132,6 +237,7 @@ impl Doh {
                 .map_err(|e| SendError::Connection(io_err(e)))?;
         }
         let resp = resp.await.map_err(|e| SendError::Connection(io_err(e)))?;
+        session.live.heard();
         if resp.status() != http::StatusCode::OK {
             return Err(SendError::Other(io_err(format!("HTTP {}", resp.status()))));
         }

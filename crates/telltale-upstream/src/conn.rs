@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::opening::{OPEN_LIMIT, Opening};
 use crate::upstream::ExchangeError;
 
 /// A bidirectional byte stream (plain TCP or TLS).
@@ -205,6 +206,8 @@ pub(crate) struct Pool {
 struct Inner {
     connector: Connector,
     conns: Mutex<Vec<Arc<Conn>>>,
+    /// REQ: UPS-008, NFR-004 (ADR-331) — the connection being opened, one at a time.
+    opening: Opening<Arc<Conn>>,
     max: usize,
     idle: Duration,
     stats: Arc<ConnStats>,
@@ -232,6 +235,7 @@ impl Pool {
             inner: Arc::new(Inner {
                 connector,
                 conns: Mutex::new(Vec::new()),
+                opening: Opening::default(),
                 max: max.max(1),
                 idle,
                 stats,
@@ -285,7 +289,8 @@ impl Pool {
     }
 
     /// The least-loaded live connection, or a new one if there is none, all are busy and the
-    /// pool has room, or `fresh` is requested.
+    /// pool has room, or `fresh` is requested. While one is being opened, a query uses a busy one
+    /// if there is one, and else waits for it.
     async fn get(&self, fresh: bool) -> Result<Arc<Conn>, ExchangeError> {
         {
             let mut conns = self.inner.conns.lock();
@@ -297,7 +302,8 @@ impl Pool {
             if let Some(c) = best
                 && !fresh
                 && (c.inflight.load(Ordering::Acquire) < BUSY_THRESHOLD
-                    || conns.len() >= self.inner.max)
+                    || conns.len() >= self.inner.max
+                    || self.inner.opening.running())
             {
                 return Ok(c);
             }
@@ -306,9 +312,10 @@ impl Pool {
         // the handshake, the connection still joins the pool for the next query, instead of
         // every query after a quiet spell starting (and abandoning) a handshake of its own.
         let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move { inner.open().await })
+        self.inner
+            .opening
+            .join(OPEN_LIMIT, async move { inner.open().await })
             .await
-            .map_err(|e| ExchangeError::Io(io::Error::other(e)))?
     }
 }
 

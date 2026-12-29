@@ -5,6 +5,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -361,21 +362,122 @@ struct Target {
     host: Host,
     port: u16,
     bootstrap: Option<Arc<Bootstrap>>,
+    /// REQ: UPS-009 (ADR-331) — which of a hostname's addresses is in use (counted on from the
+    /// first), and how many exchanges in a row have failed there.
+    turn: AtomicUsize,
+    failures: AtomicU32,
 }
 
+/// REQ: UPS-009 (ADR-331) — failures in a row before a hostname's next address is used (UDP, DoQ
+/// and DoH over HTTP/3, where a lost packet is a failure too).
+const NEXT_ADDRESS_AFTER: u32 = 3;
+/// REQ: UPS-009 (ADR-331) — how long one address may take to accept a TCP connection before the
+/// next one is tried as well (RFC 8305 §5's delay).
+const NEXT_CONNECT_AFTER: Duration = Duration::from_millis(250);
+
 impl Target {
-    async fn addr(&self) -> Result<SocketAddr, ExchangeError> {
+    /// The upstream's addresses, in the order of the lookup.
+    async fn addrs(&self) -> Result<Vec<SocketAddr>, ExchangeError> {
         match &self.host {
-            Host::Ip(ip) => Ok(SocketAddr::new(*ip, self.port)),
+            Host::Ip(ip) => Ok(vec![SocketAddr::new(*ip, self.port)]),
             Host::Name(name) => {
                 let bs = self.bootstrap.as_ref().ok_or(ExchangeError::Unresolved)?;
                 let ips = bs.resolve(name).await?;
-                ips.first()
+                Ok(ips
+                    .iter()
                     .map(|ip| SocketAddr::new(*ip, self.port))
-                    .ok_or(ExchangeError::Unresolved)
+                    .collect())
             }
         }
     }
+
+    /// The address in use.
+    ///
+    /// REQ: UPS-009 (ADR-331) — once the first has failed, addresses this machine has no route to
+    /// are passed over (IPv6 ones on an IPv4-only network).
+    async fn addr(&self) -> Result<SocketAddr, ExchangeError> {
+        if let Host::Ip(ip) = &self.host {
+            return Ok(SocketAddr::new(*ip, self.port));
+        }
+        let addrs = self.addrs().await?;
+        let turn = self.turn.load(Ordering::Relaxed);
+        let mut from_here = addrs.iter().cycle().skip(turn % addrs.len().max(1));
+        let first = from_here.next().copied();
+        if turn == 0 || first.is_some_and(has_route) {
+            return first.ok_or(ExchangeError::Unresolved);
+        }
+        from_here
+            .take(addrs.len().saturating_sub(1))
+            .copied()
+            .find(|a| has_route(*a))
+            .or(first)
+            .ok_or(ExchangeError::Unresolved)
+    }
+
+    /// Notes how an exchange went that began at `turn`. One that began before the address was
+    /// changed says nothing about the new one.
+    fn note(&self, turn: usize, r: &Result<Vec<u8>, ExchangeError>) {
+        if matches!(self.host, Host::Ip(_)) || self.turn.load(Ordering::Relaxed) != turn {
+            return;
+        }
+        match r {
+            Ok(_) => {
+                if self.failures.load(Ordering::Relaxed) != 0 {
+                    self.failures.store(0, Ordering::Relaxed);
+                }
+            }
+            Err(ExchangeError::Timeout | ExchangeError::Io(_)) => {
+                if self.failures.fetch_add(1, Ordering::Relaxed) + 1 == NEXT_ADDRESS_AFTER {
+                    self.failures.store(0, Ordering::Relaxed);
+                    self.turn.store(turn.wrapping_add(1), Ordering::Relaxed);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// A TCP connection to the first of the addresses that accepts one, starting with the one in
+    /// use, which it then is.
+    async fn connect(&self) -> io::Result<TcpStream> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        let addrs = self.addrs().await.map_err(io::Error::other)?;
+        let n = addrs.len().max(1);
+        let start = self.turn.load(Ordering::Relaxed) % n;
+        let mut rest = (0..addrs.len()).map(|i| (start + i) % n);
+        let mut waiting = FuturesUnordered::new();
+        let mut last = None;
+        loop {
+            if let Some(i) = rest.next() {
+                let addr = addrs[i];
+                waiting.push(async move { (i, TcpStream::connect(addr).await) });
+            } else if waiting.is_empty() {
+                return Err(last.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()));
+            }
+            tokio::select! {
+                Some((i, r)) = waiting.next() => match r {
+                    Ok(s) => {
+                        self.turn.store(i, Ordering::Relaxed);
+                        return Ok(s);
+                    }
+                    Err(e) => last = Some(e),
+                },
+                () = tokio::time::sleep(NEXT_CONNECT_AFTER), if rest.len() > 0 => {}
+            }
+        }
+    }
+}
+
+/// Whether this machine has a route to `addr`: a UDP socket can be connected to it, which sends
+/// nothing.
+fn has_route(addr: SocketAddr) -> bool {
+    let any: SocketAddr = if addr.is_ipv4() {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    std::net::UdpSocket::bind(any)
+        .and_then(|s| s.connect(addr))
+        .is_ok()
 }
 
 enum Transport {
@@ -458,8 +560,7 @@ async fn open_tcp(target: &Target, proxy: Option<&crate::proxy::Proxy>) -> io::R
         };
         p.connect(&dest).await?
     } else {
-        let addr = target.addr().await.map_err(io::Error::other)?;
-        TcpStream::connect(addr).await?
+        target.connect().await?
     };
     s.set_nodelay(true)?;
     Ok(s)
@@ -570,6 +671,8 @@ impl Upstream {
             host: endpoint.host.clone(),
             port: endpoint.port,
             bootstrap: opts.bootstrap.clone(),
+            turn: AtomicUsize::new(0),
+            failures: AtomicU32::new(0),
         });
         // TLS name to verify: tls_server_name, else the URL host (DNS name or IP literal).
         let tls_name = match (&opts.tls_server_name, &endpoint.host) {
@@ -1070,7 +1173,15 @@ impl Upstream {
             .get()
             .filter(|_| !self.self_probe && !matches!(self.transport, Transport::Recursive(_)));
         let sent = observer.map(|_| std::time::SystemTime::now());
+        let turn = self.target.turn.load(Ordering::Relaxed);
         let result = self.send(query, id, timeout, doq_conn_id).await;
+        // REQ: UPS-009 (ADR-331) — over TCP the connection tries the addresses itself.
+        if matches!(
+            self.transport,
+            Transport::Udp { relay: None, .. } | Transport::Quic(_) | Transport::H3(_)
+        ) {
+            self.target.note(turn, &result);
+        }
         if let (Some(obs), Some(sent)) = (observer, sent) {
             let addr = match &self.transport {
                 Transport::Plugin(..) => None,

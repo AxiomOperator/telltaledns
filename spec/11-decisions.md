@@ -7477,3 +7477,22 @@ REQ: FLT-001, FLT-003.
 **Consequences:** the query path reads the view from a table instead of using the position: one more load, no lock and no allocation. A change to any setting of an upstream, its weight included, empties the cache of the groups that use it. A view comes round again after 65,535 others.
 
 REQ: DNS-006, DNS-009, UPS-007.
+
+## ADR-331 — Upstreams that say nothing: one bounded attempt to connect, a PING on DoH, and the next server or address (Proposed)
+
+**Context:** UPS-001, UPS-008, UPS-009, NFR-004. Pooled TCP and DoT connections and DoQ end a connection that has gone silent (`spec/04` §5, ADR-235). Four other places waited on something that says nothing: a DoH connection dropped without a FIN was used until TCP gave up, many minutes later; opening a TCP or TLS connection had no limit and every waiting query began one of its own; a bootstrap lookup asked its servers one after the other, 2 s each, inside a query that has 1 s; and only the first of a hostname's addresses was ever used.
+
+**Decision:**
+1. *Connecting* (TCP, DoT, DoH): one attempt at a time per upstream, in a task of its own, for at most 5 s from the address lookup to the end of the handshake. Queries that need it wait for it and share its outcome. A query uses a busy connection rather than wait for a new one.
+2. *DoH:* when a query has waited 1 s with nothing heard on the connection, an HTTP/2 PING is sent. If nothing at all is heard until 3 s after the query, the connection is closed and the queries on it are sent once more on a new one. A server that is only slow with one name answers the PING and keeps its connection.
+3. *Bootstrap:* a lookup runs in a task of its own, shared by the queries that need it, A and AAAA at once. The servers keep their order; the next one is asked as well after 300 ms, or at once when one fails or answers with an error code.
+4. *Addresses:* a TCP connection is tried to each address in turn, the next one after 250 ms or a failure, and the one that worked is tried first from then on. Over UDP, DoQ and DoH over HTTP/3 the next address is used after three failures in a row, passing over those this machine has no route to.
+
+**Alternatives:**
+- *Ask all bootstrap servers at once:* shows every name to every server, also when the first works.
+- *Change the address on the first UDP timeout:* one lost packet would do it.
+- *Replace a DoH connection after 3 s of waiting, without a PING:* a slow name at a recursive server would cost a handshake each time.
+
+**Consequences:** while an upstream refuses connections, queries that arrive together fail together with the one attempt. An HTTP or SOCKS5 proxy still gets the hostname and picks the address itself. The addresses are the lookup's, IPv4 first.
+
+REQ: UPS-001, UPS-008, UPS-009, NFR-004.
