@@ -1476,6 +1476,7 @@ struct Canary {
 }
 
 /// The primary's publisher: what it published, the rollout in progress, the pin.
+#[allow(clippy::struct_excessive_bools)] // independent facts, not the states of one thing
 struct Primary {
     cluster: Arc<Cluster>,
     sources: Arc<Sources>,
