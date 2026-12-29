@@ -22,8 +22,9 @@
 </script>
 
 {#if waiting > 0}
-  <a class="pill" href={href('/agent-changes')} data-testid="agent-inbox">
-    {tn('{n} agent change to review', '{n} agent changes to review', waiting, { n: waiting })}
+  {@const words = tn('{n} agent change to review', '{n} agent changes to review', waiting, { n: waiting })}
+  <a class="pill" href={href('/agent-changes')} title={words} data-testid="agent-inbox">
+    {words}
   </a>
 {/if}
 
@@ -38,5 +39,14 @@
     font-size: 0.85rem;
     font-weight: 600;
     white-space: nowrap;
+  }
+  /* On a phone the header has no room for all of it: cut short rather than make the page scroll sideways. */
+  @media (max-width: 760px) {
+    .pill {
+      display: block;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
   }
 </style>

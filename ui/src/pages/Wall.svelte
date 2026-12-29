@@ -8,6 +8,7 @@
   // move the hero. `prefers-reduced-motion` or `?motion=off`: nothing moves.
   import { onDestroy, untrack } from 'svelte';
   import type { S } from '../lib/api';
+  import { liveStream, type LiveState } from '../lib/live';
   import { navigate, route } from '../lib/router.svelte';
   import { clock } from '../lib/format';
   import { session } from '../lib/session.svelte';
@@ -136,13 +137,20 @@
   // The live tail: the newest 50, flushed four times a second; frames are dropped, never queued.
   const ticker = new Ticker<S['QueryRow']>(50);
   let rows = $state<S['QueryRow'][]>([]);
+  // REQ: OBS-035 — whether the tail is live: rows that stopped coming look the same as a quiet network.
+  let tail = $state<LiveState>('connecting');
   $effect(() => {
-    const es = new EventSource('/api/v1/queries/stream');
     let pending: S['QueryRow'][] = [];
-    es.addEventListener('query', (m) => {
-      pending.push(JSON.parse((m as MessageEvent).data) as S['QueryRow']);
-      if (pending.length > 50) pending = pending.slice(-50);
-    });
+    const close = liveStream(
+      '/api/v1/queries/stream',
+      {
+        query: (data) => {
+          pending.push(JSON.parse(data) as S['QueryRow']);
+          if (pending.length > 50) pending = pending.slice(-50);
+        },
+      },
+      (s) => (tail = s),
+    );
     const flush = setInterval(() => {
       if (pending.length === 0 || document.visibilityState !== 'visible') return;
       ticker.push(pending);
@@ -150,7 +158,7 @@
       rows = ticker.items.slice(0, 24);
     }, 250);
     return () => {
-      es.close();
+      close();
       clearInterval(flush);
     };
   });
@@ -178,6 +186,7 @@
     <Logo />
     <span class="clock" data-testid="wall-clock">{clock(now)}</span>
     {#if paused}<span class="paused" data-testid="wall-paused">{t('paused')}</span>{/if}
+    {#if tail === 'retrying'}<span class="paused" role="status" data-testid="wall-offline">{t('not live: reconnecting…')}</span>{/if}
   </div>
   {#if single && hero}
     <h1 class="title" class:fade={motion && !titleShown} class:gone={!motion && !titleShown}>{tk(PANEL_TITLE[hero])}</h1>

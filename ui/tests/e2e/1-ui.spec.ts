@@ -2175,6 +2175,8 @@ test('agt_007 approve an agent plan in the UI', async () => {
   expect((await mcp('apply_plan', { planId: id })).isError).toBe(true);
 
   await page.goto('/#/');
+  // The header asks every 15 s, and once when the page loads.
+  await page.reload();
   await expect(page.getByTestId('agent-inbox')).toHaveText('1 agent change to review', { timeout: 20000 });
   await page.getByTestId('agent-inbox').click();
   await expect(page.getByRole('heading', { name: 'Agent changes' })).toBeVisible();

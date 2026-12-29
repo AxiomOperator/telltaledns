@@ -124,6 +124,10 @@
     <!-- REQ: API-004 (issue #193, ADR-263) — no button and no form while the browser is on its way: nothing to click. -->
     <p class="muted" role="status" data-testid="autostart-going">{t('Taking you to {name} to sign in…', { name: only?.name ?? '' })}</p>
   {:else}
+  {#if session.signOutFailed}
+    <!-- REQ: API-003 — the sign-out got no answer or an error: this browser may still be signed in. -->
+    <div class="notice warn" role="alert" data-testid="sign-out-failed">{t('TelltaleDNS did not confirm the sign-out, so this browser may still be signed in. Reload the page: if you are, sign out again.')}</div>
+  {/if}
   {#if loginError}
     <div class="notice bad provider-error" role="alert">{loginError}</div>
   {/if}

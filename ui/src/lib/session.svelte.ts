@@ -1,6 +1,6 @@
 // Who is signed in. Loaded from GET /auth/status on start and after sign-in/out.
 
-import { api, setCsrf, whenSignedOut, type S } from './api';
+import { api, ApiError, setCsrf, whenSignedOut, type S } from './api';
 import { clearHeld, markHeld } from './autostart';
 import { devpack } from './i18n/devpack';
 
@@ -15,6 +15,8 @@ export const session = $state({
   localLogin: true,
   /** REQ: API-004 (ADR-175) — password sign-in is limited to admins on trusted networks. */
   passwordLoginRestricted: false,
+  /** The last sign-out got no answer, or an error: the server may still have the session. */
+  signOutFailed: false,
 });
 
 export async function refreshSession() {
@@ -41,6 +43,7 @@ export async function refreshSession() {
 /** After sign-in or setup. */
 export function signedIn(r: S['LoginResponse']) {
   setCsrf(r.csrfToken);
+  session.signOutFailed = false;
   session.user = r.user;
   session.setupRequired = false;
   clearHeld();
@@ -79,6 +82,10 @@ async function leave() {
   try {
     // REQ: API-004 — OIDC sessions also sign out at the provider.
     next = safeLogoutUrl((await api.logout())?.logoutUrl ?? undefined);
+    session.signOutFailed = false;
+  } catch (e) {
+    // REQ: API-003 — the page leaves all the same, and the sign-in page says that the session may still be open. (401: it is over.)
+    session.signOutFailed = !(e instanceof ApiError && e.status === 401);
   } finally {
     setCsrf(undefined);
     // Set before the user is cleared: a test pack's code never reloads a page that leaves for the provider, and

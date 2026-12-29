@@ -59,7 +59,7 @@
 
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { api, type EntryPath, type S } from '../api';
+  import { api, ApiError, type EntryPath, type S } from '../api';
   import { num } from '../format';
   import { can } from '../session.svelte';
   import { currentMode } from '../mode.svelte';
@@ -192,6 +192,17 @@
   let result = $state<S['ConfigChange'] | null>(null);
   let busy = $state(false);
   let formError = $state<unknown>(null);
+  // REQ: API-002 — the entry as the form was filled from it: a save checks that it is still this.
+  let base = 'null';
+  // The draft as the form was opened: one that differs is asked about before Escape throws it away.
+  let opened = $state('');
+  const definitionOf = (e?: S['ConfigEntry']) => JSON.stringify(e?.definition ?? null);
+  // The draft the preview is of. One that is changed after its preview is checked again before it can be applied.
+  const draft = $derived(editing ? JSON.stringify([editing.name, editing.values, texts]) : '');
+  let checked = '';
+  $effect(() => {
+    if (preview && draft !== checked) preview = null;
+  });
   let activeTab = $state('configured');
   let tablist = $state<HTMLDivElement>();
   let selectedPreset = $state('');
@@ -300,7 +311,9 @@
     const def = (e?.definition ?? {}) as Record<string, unknown>;
     const initial = e ? {} : initialValues();
     editing = { name: e?.name ?? '', isNew: !e, values: unpackValues(def, initial), entry: e };
+    base = definitionOf(e);
     resetTexts();
+    opened = draft;
   }
 
   /** Opens the Add drawer pre-filled with a draft (e.g. customizing a suggested list). */
@@ -312,7 +325,9 @@
     selectedPreset = presetName;
     onopen?.();
     editing = { name, isNew: true, values: unpackValues(values, initialValues()) };
+    base = definitionOf();
     resetTexts();
+    opened = draft;
   }
 
   function pickPreset(name: string) {
@@ -365,13 +380,22 @@
     return v;
   }
 
+  const exists = (name: string) => t('{name} already exists. Close this and edit it instead.', { name });
   async function check(e: SubmitEvent) {
     e.preventDefault();
     if (!editing) return;
     busy = true;
     formError = null;
     try {
-      preview = await api.putEntry(path, editing.name.trim(), body(), true);
+      const name = editing.name.trim();
+      // A PUT replaces what has the name: from the Add form that would be somebody's entry.
+      if (editing.isNew && entries.some((x) => x.name === name && x.definition)) {
+        throw new Error(exists(name));
+      }
+      const of = draft;
+      const p = await api.putEntry(path, name, body(), true);
+      checked = of;
+      preview = p;
     } catch (err) {
       formError = err;
       preview = null;
@@ -379,11 +403,33 @@
       busy = false;
     }
   }
+  /** REQ: API-002 — saves the draft on the configuration it was made on: the entry is read again first, and the save names the version
+   * it was read at (`If-Match`). A change to anything else in between is read past; one to this entry stops the save. */
+  async function save(name: string): Promise<S['ConfigChange']> {
+    for (let left = 3; ; left--) {
+      const version = await api.configVersion();
+      const now = (await api.configEntries(kind)).items;
+      const found = definitionOf(now.find((x) => x.name === name));
+      if (found !== base) {
+        entries = now;
+        if (editing?.isNew) throw new Error(exists(name));
+        base = found;
+        preview = null;
+        throw new Error(t('{name} was changed by someone else while this was open. Nothing was saved. If you check and apply again, your version replaces theirs.', { name }));
+      }
+      try {
+        return await api.putEntry(path, name, body(), false, undefined, version);
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 412) || left <= 1) throw err;
+      }
+    }
+  }
   async function apply() {
     if (!editing) return;
     busy = true;
+    formError = null;
     try {
-      result = await api.putEntry(path, editing.name.trim(), body(), false);
+      result = await save(editing.name.trim());
       preview = null;
       // T8.2 (ADR-181) — a pasted value is sent once: not kept in the page once it's saved
       // (the form can stay open to show what to keep in Git).
@@ -524,7 +570,7 @@
 {/if}
 
 {#if editing}
-  <Drawer title={editing.isNew ? t('Add {noun}', { noun }) : `${noun}: ${editing.name}`} onclose={() => (editing = null)}>
+  <Drawer title={editing.isNew ? t('Add {noun}', { noun }) : `${noun}: ${editing.name}`} onclose={() => (editing = null)} unsaved={!result && draft !== opened}>
     {#if result?.keepInGit}
       <p class="notice ok small">{result.applied ? t('Saved.') : ''}</p>
       <KeepInGit toml={result.keepInGit} />

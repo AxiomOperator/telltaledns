@@ -536,14 +536,24 @@
   let auditText = $state('');
   let auditError = $state<unknown>(null);
   let verified = $state<S['AuditVerify'] | null>(null);
+  // REQ: API-006 — one read counts, the newest: a second click on Older while one is read adds nothing twice, and entries of an
+  // action chosen before are not added to those of the one chosen now.
+  let auditSeq = 0;
+  let auditMore = $state(false);
   async function loadAudit(more = false) {
+    if (more && auditMore) return;
+    const seq = ++auditSeq;
+    auditMore = more;
     auditError = null;
     try {
       const page = await api.audit({ action: auditAction || undefined, cursor: more ? auditCursor : undefined, limit: 100 });
+      if (seq !== auditSeq) return;
       audit = more ? [...audit, ...page.items] : page.items;
       auditCursor = page.nextCursor ?? undefined;
     } catch (err) {
-      auditError = err;
+      if (seq === auditSeq) auditError = err;
+    } finally {
+      if (seq === auditSeq) auditMore = false;
     }
   }
   const verifyAudit = () =>
@@ -1091,7 +1101,7 @@
         </div>
         {/if}
         {#if auditCursor}
-          <div class="row foot"><span class="spacer"></span><button onclick={() => loadAudit(true)}>{t('Older')}</button></div>
+          <div class="row foot"><span class="spacer"></span><button disabled={auditMore} onclick={() => loadAudit(true)}>{t('Older')}</button></div>
         {/if}
       {/if}
     </section>

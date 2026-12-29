@@ -5,6 +5,7 @@
   // write nothing: who and for how long are chosen there.
   import { onDestroy } from 'svelte';
   import { api, type S } from '../lib/api';
+  import { liveStream, type LiveState } from '../lib/live';
   import { route, navigate } from '../lib/router.svelte';
   import { logDate, logDateTimeTz, logDayKey, logDayLabel, logTime, ms, num } from '../lib/format';
   import { browserTz, displayTz, ianaTimeZones, setDisplayTz } from '../lib/tz.svelte';
@@ -210,7 +211,7 @@
   // batches every 250 ms and the newest MAX_LIVE are kept.
   const MAX_LIVE = 500;
   let skipped = $state(0);
-  let liveState = $state<'connecting' | 'open' | 'retrying'>('connecting');
+  let liveState = $state<LiveState>('connecting');
 
   function streamParams(): string {
     const q = query();
@@ -234,25 +235,23 @@
     scanned = null;
     skipped = 0;
     error = null;
-    liveState = 'connecting';
     const qs = streamParams();
-    const es = new EventSource(`/api/v1/queries/stream${qs ? `?${qs}` : ''}`);
     let pending: S['QueryRow'][] = [];
-    es.addEventListener('query', (m) => {
-      pending.push(JSON.parse((m as MessageEvent).data) as S['QueryRow']);
-    });
-    es.addEventListener('dropped', (m) => {
-      skipped += (JSON.parse((m as MessageEvent).data) as S['TailDropped']).dropped;
-    });
-    es.onopen = () => (liveState = 'open');
-    es.onerror = () => (liveState = 'retrying');
+    const close = liveStream(
+      `/api/v1/queries/stream${qs ? `?${qs}` : ''}`,
+      {
+        query: (data) => pending.push(JSON.parse(data) as S['QueryRow']),
+        dropped: (data) => (skipped += (JSON.parse(data) as S['TailDropped']).dropped),
+      },
+      (s) => (liveState = s),
+    );
     const flush = setInterval(() => {
       if (pending.length === 0) return;
       rows = [...pending.reverse(), ...rows].slice(0, MAX_LIVE);
       pending = [];
     }, 250);
     return () => {
-      es.close();
+      close();
       clearInterval(flush);
     };
   });

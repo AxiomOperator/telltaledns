@@ -140,12 +140,15 @@
   let busy = $state(false);
   let formError = $state('');
   let done = $state('');
+  // The name this form saved last: saving it again changes one's own records.
+  let savedName = '';
   let keepInGit = $state<string | null>(null);
   let pageKeepInGit = $state<string | null>(null);
 
   function openAdd() {
     ed = { title: t('Add a name'), edit: false, name: '', records: [{ type: 'A', value: '', ttl: '' }], wizard: false, step: 1, domain: '', label: '' };
-    formError = done = '';
+    openedAs = JSON.stringify(ed);
+    formError = done = savedName = '';
     keepInGit = pageKeepInGit = null;
   }
   function openEdit(n: S['LocalName']) {
@@ -153,14 +156,18 @@
       ? n.records.map((r) => ({ type: r.type, value: r.value, ttl: r.ttl != null ? String(r.ttl) : '' }))
       : [{ type: 'A', value: '', ttl: '' }];
     ed = { title: t('Edit {name}', { name: n.name }), edit: true, name: n.name, records, wizard: false, step: 1, domain: '', label: '' };
-    formError = done = '';
+    openedAs = JSON.stringify(ed);
+    formError = done = savedName = '';
     keepInGit = pageKeepInGit = null;
   }
   function openWizard() {
     ed = { title: t('Set up my home domain'), edit: false, name: '', records: [{ type: 'A', value: '', ttl: '' }], wizard: true, step: 1, domain: 'home.arpa', label: '' };
-    formError = done = '';
+    openedAs = JSON.stringify(ed);
+    formError = done = savedName = '';
     keepInGit = pageKeepInGit = null;
   }
+  // What the form held when it was opened or last saved: one that differs is asked about before Escape throws it away.
+  let openedAs = $state('');
   function addRecord() {
     if (!ed) return;
     ed.records = [...ed.records, { type: 'A', value: '', ttl: '' }];
@@ -221,7 +228,17 @@
     busy = true;
     formError = '';
     try {
+      // REQ: API-011 — a save replaces all of a name's records: from the Add form that would be records nobody was shown.
+      if (!ed.edit) {
+        names = (await api.localNames()).items;
+        if (fullName !== savedName && names.some((n) => n.name.toLowerCase() === fullName)) {
+          formError = t('{name} already has records. Close this and use Edit on its row to change or add to them.', { name: fullName });
+          return;
+        }
+      }
       const res = await api.putRecords(fullName, { records });
+      savedName = fullName;
+      openedAs = JSON.stringify(ed);
       keepInGit = res.keepInGit ?? null;
       done = t('Saved. {name} now answers on every device.', { name: fullName });
       load();
@@ -424,7 +441,7 @@
 </div>
 
 {#if ed}
-  <Drawer title={ed.title} onclose={() => (ed = null)}>
+  <Drawer title={ed.title} onclose={() => (ed = null)} unsaved={JSON.stringify(ed) !== openedAs}>
     <form class="stack" onsubmit={saveName}>
       <GitopsNotice mode="node" />
       {#if ed.wizard && ed.step === 1}
