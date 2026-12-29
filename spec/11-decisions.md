@@ -7440,3 +7440,40 @@ REQ: DNS-011, NFR-004.
 **Consequences:** about 5.6 KiB is free. The budget remains a gate: a build over it fails. It does not change the image cap, which the UI also counts against.
 
 REQ: NFR-001, API-012.
+
+## ADR-327 — Regex rules that would apply too widely are left out, and lists are compiled again when their reading changes (Proposed)
+
+**Context:** FLT-001, FLT-003. ADR-017 says that a rule is never applied without a modifier it has. The snapshot's regex rules hold only query types and `$important`, and a `/regex/` line with `$client`, `$denyallow` or `$dnsrewrite` was applied to everyone, without them. A line such as `example.org|` reads as a regex with an empty alternative, which matches every name: in a block list it blocked all DNS of the groups using it, in an allow list it turned blocking off. A snapshot was reused whenever its lists were unchanged, so a corrected parser would have changed nothing until a list changed.
+
+**Decision:**
+1. A regex rule with `$client`, `$denyallow` or `$dnsrewrite` is **unsupported**: counted, skipped and reported with its line.
+2. A regex that can match without reading a character, at a place every name has, matches every name (`example.org|`, `^(ads)?`, an unfinished `(^|\.)`). It is **invalid** unless it says so with a `.*`. `/.*/` stays valid: a block list of everything with an allow list beside it is a real use.
+3. The manifest records `compiler`, a number raised with any change to how a line is read or to what a snapshot keeps of it, and `max_regexes`. A node that compiles does so again at its next start when either differs from its own. A manifest without them counts as another compiler's. Nothing else reads them, so older builds open these snapshots and this one opens theirs.
+
+**Alternatives:**
+- *Carry the three modifiers on regex rules:* not done here. A replica of an older build would ignore the new fields in a snapshot it is sent, and apply the rule to everyone.
+- *Refuse every regex that matches the empty string:* refuses `/.*/`.
+- *Raise the snapshot's `format`:* an older replica would refuse the snapshot and stay on its old filter.
+
+**Consequences:** the first start after the upgrade compiles the lists once more; the old snapshot serves until that is done, a few seconds. A `@@/regex/$client=…` exception that used to apply to everyone applies to nobody. In a cluster, only the primary's upgrade changes the filter.
+
+REQ: FLT-001, FLT-003.
+
+## ADR-328 — A cache view stays with its upstream group's servers across reloads (Proposed)
+
+**Context:** DNS-006, UPS-007. ADR-096 relies on the cache keeping the answers of different upstream groups apart. The view in the key was the group's position in the configuration, and the cache is kept across reloads, so an edit that moved a group (one made in the web UI is enough) handed its cached answers to the group now in its place: a child's device could get the unfiltered answer, and the other way round. A question on its way when the reload came was asked of the group in its place too.
+
+**Decision:**
+1. A router built at start gives each group its position as its view, as before. A reload keeps the view of a group with the same name whose servers (members and backups, in order) are defined exactly as before, wherever it stands. Every other group gets a view that no group in use has.
+2. What was cached under the views that went out of use is dropped at the reload.
+3. A question that chose its group before the reload is still asked of that group while it lives (the replaced router is freed after 2 s), and gets no answer after that. It is never asked of another.
+4. The cache dump (DNS-009) holds positions, as before: the views are written as the positions they have at the stop.
+
+**Alternatives:**
+- *Drop the whole cache when `[[upstream]]`, `[[upstream_group]]` or `[[route]]` changes:* simpler, but one group's edit would empty the cache for all of them, and a question on its way could still cross.
+- *Keep the answers of a group whose servers changed:* they would outlive the servers they came from, by their TTL and the stale window.
+- *Hash the group's name into the view:* 16 bits can collide, and a group under the same name with other servers would keep the old answers.
+
+**Consequences:** the query path reads the view from a table instead of using the position: one more load, no lock and no allocation. A change to any setting of an upstream, its weight included, empties the cache of the groups that use it. A view comes round again after 65,535 others.
+
+REQ: DNS-006, DNS-009, UPS-007.

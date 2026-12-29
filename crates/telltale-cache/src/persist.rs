@@ -6,7 +6,7 @@
 //! u16, flags u8, view u16, age u32 (seconds), ttl u32, hits u32, `question_end` u16, name
 //! (u16 length + bytes), wire (u32 length + bytes), and TTL offsets (u16 count + u16 each).
 //!
-//! - **Fingerprint:** a "view" is a position in the routing configuration, so the dump
+//! - **Fingerprint:** a dumped "view" is a position in the routing configuration, so the dump
 //!   carries a fingerprint of it. A dump taken under different upstreams or routes is
 //!   ignored rather than serving one group's answer to another.
 //! - **Re-keyed on load:** keys hash the name with a per-process seed, so they're recomputed.
@@ -26,6 +26,19 @@ const MAGIC: &[u8; 4] = b"TTC1";
 impl Cache {
     /// Writes every entry to `out`; returns how many.
     pub fn dump(&self, now: Instant, fingerprint: u64, out: &mut impl Write) -> io::Result<usize> {
+        self.dump_views(now, fingerprint, Some, out)
+    }
+
+    /// REQ: DNS-009, UPS-007 (ADR-328) — like [`Cache::dump`], writing each entry's view as
+    /// `position` gives it (a running router's views aren't positions once it was reloaded; the
+    /// next start's are) and leaving out the entries it gives none for.
+    pub fn dump_views(
+        &self,
+        now: Instant,
+        fingerprint: u64,
+        position: impl Fn(u16) -> Option<u16>,
+        out: &mut impl Write,
+    ) -> io::Result<usize> {
         out.write_all(MAGIC)?;
         out.write_all(&fingerprint.to_le_bytes())?;
         out.write_all(&unix_now().to_le_bytes())?;
@@ -38,8 +51,11 @@ impl Cache {
                 if k.ecs != 0 {
                     return true;
                 }
+                let Some(view) = position(k.view) else {
+                    return true;
+                };
                 if err.is_none()
-                    && let Err(x) = write_entry(out, k, e, now)
+                    && let Err(x) = write_entry(out, k, view, e, now)
                 {
                     err = Some(x);
                 }
@@ -142,12 +158,18 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn write_entry(out: &mut impl Write, k: &CacheKey, e: &Entry, now: Instant) -> io::Result<()> {
+fn write_entry(
+    out: &mut impl Write,
+    k: &CacheKey,
+    view: u16,
+    e: &Entry,
+    now: Instant,
+) -> io::Result<()> {
     let too_big = || io::Error::other("entry too large");
     out.write_all(&k.qtype.to_le_bytes())?;
     out.write_all(&k.qclass.to_le_bytes())?;
     out.write_all(&[k.flags])?;
-    out.write_all(&k.view.to_le_bytes())?;
+    out.write_all(&view.to_le_bytes())?;
     out.write_all(&e.elapsed_secs(now).to_le_bytes())?;
     out.write_all(&e.ttl.to_le_bytes())?;
     out.write_all(&e.hits.to_le_bytes())?;
@@ -236,6 +258,44 @@ mod tests {
         r.extend_from_slice(&ttl.to_be_bytes());
         r.extend_from_slice(&[0, 4, 192, 0, 2, 1]);
         r
+    }
+
+    // REQ: DNS-009, UPS-007 (ADR-328) — a dump holds positions: each entry's view is written as the
+    // caller maps it, and an entry of a view with no position is left out.
+    #[test]
+    fn dns_009_a_dump_writes_views_as_positions() {
+        let now = Instant::now();
+        let cache = Cache::new(CachePolicy::default());
+        let req = query("keep.example");
+        let q = parse_query(&req).unwrap();
+        let key = |view| CacheKey::new(&q, q.qname.hash64(1), view);
+        for view in [7, 9] {
+            cache
+                .insert(&key(view), &q, &answer(&req, 3600), now)
+                .unwrap();
+        }
+        let mut dump = Vec::new();
+        let n = cache
+            .dump_views(now, 42, |v| (v == 7).then_some(0), &mut dump)
+            .unwrap();
+        assert_eq!(n, 1);
+        let after = Cache::new(CachePolicy::default());
+        let hash = |_: &[u8]| Some(q.qname.hash64(1));
+        assert_eq!(after.load(&dump, now, 42, hash).unwrap(), 1);
+        let views: Vec<u16> = after
+            .inspect(&q.qname, now)
+            .iter()
+            .map(|e| e.view)
+            .collect();
+        assert_eq!(views, [0]);
+        // What a reload does: only the views in use stay.
+        assert_eq!(cache.retain_views(&[9]), 1);
+        let views: Vec<u16> = cache
+            .inspect(&q.qname, now)
+            .iter()
+            .map(|e| e.view)
+            .collect();
+        assert_eq!(views, [9]);
     }
 
     // REQ: DNS-009 — a dump reloads into a fresh cache (re-keyed with a new seed); entries

@@ -165,6 +165,33 @@ fn reused_router(
     Ok(Some(Arc::new(router)))
 }
 
+/// The router of a reload from `current` to `new`: the `running` one, or one over its upstreams
+/// ([`reused_router`]), else a new one.
+///
+/// REQ: DNS-006, UPS-007 (ADR-328) — a new one keeps the cache views of the groups that ask the
+/// same servers as before, and gives the others views of their own, so no answer passes from one
+/// upstream group to another.
+pub(crate) fn next_router(
+    current: &Config,
+    new: &Config,
+    running: &Arc<Router>,
+    same_upstreams: bool,
+) -> Result<Arc<Router>, Vec<String>> {
+    if let Some(r) = reused_router(current, new, running, same_upstreams)? {
+        return Ok(r);
+    }
+    Ok(Arc::new(new_router(new)?.keep_views(new, running, current)))
+}
+
+/// A router built from `cfg` alone.
+fn new_router(cfg: &Config) -> Result<Router, Vec<String>> {
+    Router::from_config(cfg).map_err(|errs| {
+        errs.into_iter()
+            .map(|e| format!("upstreams: {e}"))
+            .collect::<Vec<_>>()
+    })
+}
+
 /// Builds everything a reload can replace: upstreams/routes and policy (incl. local records).
 pub(crate) fn build_dynamic(
     cfg: &Config,
@@ -172,11 +199,7 @@ pub(crate) fn build_dynamic(
 ) -> Result<(Arc<Router>, Policy), Vec<String>> {
     let router = match reuse {
         Some(r) => r,
-        None => Arc::new(Router::from_config(cfg).map_err(|errs| {
-            errs.into_iter()
-                .map(|e| format!("upstreams: {e}"))
-                .collect::<Vec<_>>()
-        })?),
+        None => Arc::new(new_router(cfg)?),
     };
     let (local, report) = LocalData::from_config(cfg);
     for w in &report.warnings {
@@ -1958,7 +1981,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         }
         health.abort();
         if cfg.cache.persist {
-            save_cache(&cfg, &cache);
+            save_cache(&cfg, &cache, &pipeline.current().router);
         }
         return Ok(());
     };
@@ -2344,7 +2367,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         l.stop();
     }
     if current.cache.persist {
-        save_cache(&current, &cache);
+        save_cache(&current, &cache, &pipeline.current().router);
     }
     Ok(())
 }
@@ -2419,12 +2442,20 @@ fn load_cache(
 }
 
 /// REQ: DNS-009 — dumps the cache on shutdown (owner-only: it reveals what was looked up).
-fn save_cache(cfg: &Config, cache: &Cache) {
+fn save_cache(cfg: &Config, cache: &Cache, router: &Router) {
     let path = cache_dump_path(cfg);
     let tmp = path.with_extension("tmp");
     let mut buf = Vec::new();
     let result = cache
-        .dump(std::time::Instant::now(), cache_fingerprint(cfg), &mut buf)
+        .dump_views(
+            std::time::Instant::now(),
+            cache_fingerprint(cfg),
+            |view| {
+                let i = router.views().iter().position(|v| *v == view)?;
+                u16::try_from(i).ok()
+            },
+            &mut buf,
+        )
         .and_then(|n| {
             std::fs::write(&tmp, &buf)?;
             #[cfg(unix)]
@@ -2506,8 +2537,9 @@ async fn reload(
         && current.upstream_group == new.upstream_group
         && current.route == new.route
         && current.listen == new.listen;
-    let built = reused_router(current, &new, &pipeline.current().router, same_upstreams)
-        .and_then(|reuse| build_dynamic(&new, reuse));
+    let running = Arc::clone(&pipeline.current().router);
+    let built = next_router(current, &new, &running, same_upstreams)
+        .and_then(|router| build_dynamic(&new, Some(router)));
     let (router, policy) = match built {
         Ok(v) => v,
         Err(errs) => {

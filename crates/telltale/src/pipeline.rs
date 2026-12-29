@@ -1186,6 +1186,23 @@ impl Pipeline {
             }
             old
         };
+        // REQ: DNS-006, UPS-007 (ADR-328) — the answers of upstream groups that are gone, or whose
+        // servers changed: nothing reads them any more (a new group's view is never an old one's),
+        // so their room is given back. Off the query path.
+        let live = self.state.load();
+        if old
+            .router
+            .views()
+            .iter()
+            .any(|v| !live.router.views().contains(v))
+        {
+            let dropped = self.cache.retain_views(live.router.views());
+            tracing::info!(
+                dropped,
+                "cache: dropped the answers of upstream groups that changed"
+            );
+        }
+        drop(live);
         retire(old);
         // Group/client changes re-derive the per-client list masks for the current snapshot.
         self.set_filter(None);
@@ -2951,7 +2968,7 @@ impl Pipeline {
         // REQ: DNS-015 (T9.9) — the subnet the key was scoped to (prefetches keep it too).
         question.client_subnet = key.ecs();
         // The view chosen at selection time (by qname, qtype, and client groups) names the group.
-        let group = Arc::clone(st.router.group_by_view(view)?);
+        let group = st.router.group_by_view(view)?;
         let started = Instant::now();
         // REQ: DNS-011, DNS-009 (ADR-098) — the epoch first, then the setting: a reload stores the
         // new setting before it moves the epoch on, so a miss never pairs the new epoch with the
@@ -7579,6 +7596,10 @@ mod ecs_tests;
 #[cfg(test)]
 #[path = "pipeline_flight_tests.rs"]
 mod flight_tests;
+
+#[cfg(test)]
+#[path = "pipeline_views_tests.rs"]
+mod views_tests;
 
 #[cfg(test)]
 #[path = "pipeline_stage_tests.rs"]

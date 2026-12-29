@@ -655,6 +655,20 @@ impl Cache {
         removed
     }
 
+    /// REQ: DNS-006, UPS-007 (ADR-328) — keeps only the entries of the routing views `live`, in one
+    /// pass over the cache (one shard lock at a time). Returns how many were removed.
+    pub fn retain_views(&self, live: &[u16]) -> usize {
+        let mut removed = 0;
+        for s in &self.shards {
+            s.0.lock().fifo.retain(|k, _| {
+                let keep = live.contains(&k.view);
+                removed += usize::from(!keep);
+                keep
+            });
+        }
+        removed
+    }
+
     /// Sums counters across shards (takes each shard lock briefly).
     pub fn stats(&self) -> CacheStats {
         let mut t = CacheStats::default();

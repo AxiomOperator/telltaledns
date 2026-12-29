@@ -4,7 +4,7 @@
 //! suffix wins; routes without suffixes match any name. Unmatched queries use `default`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use std::net::SocketAddr;
@@ -56,9 +56,94 @@ pub struct Router {
     routes: Vec<Route>,
     default: Option<usize>,
     upstreams: Vec<Arc<Upstream>>,
+    /// REQ: DNS-006, UPS-007 (ADR-328) — the cache view of each group (same order as `groups`): its
+    /// position in a router built at start, and kept or given anew by [`Router::keep_views`].
+    views: Vec<u16>,
+    /// The view the next group that needs a new one gets.
+    next_view: u16,
+    /// The groups the last reload took out of use, by the views they had: a query that chose one
+    /// just before the reload still asks it. Weak: they live as long as the replaced router does.
+    retired: Vec<(u16, Weak<Group>)>,
+}
+
+/// The views of `n` groups in a router with none before it: their positions.
+fn first_views(n: usize) -> (Vec<u16>, u16) {
+    let end = u16::try_from(n).unwrap_or(u16::MAX);
+    let views = (0..n)
+        .map(|i| u16::try_from(i).unwrap_or(u16::MAX))
+        .collect();
+    (views, end)
+}
+
+/// What the answers of the upstream group `name` of `cfg` depend on: the definitions of its
+/// members and its backups, in order.
+fn servers<'a>(
+    cfg: &'a Config,
+    name: &str,
+) -> Option<[Vec<Option<&'a telltale_config::Upstream>>; 2]> {
+    let g = cfg
+        .upstream_group
+        .iter()
+        .find(|g| g.name.as_str() == name)?;
+    let of = |names: &[telltale_config::SafeString]| {
+        names
+            .iter()
+            .map(|m| cfg.upstream.iter().find(|u| u.name == *m))
+            .collect()
+    };
+    Some([of(&g.members), of(&g.backup)])
 }
 
 impl Router {
+    /// REQ: DNS-006, UPS-007 (ADR-328) — gives this router, built from `new` to replace `running`
+    /// (built from `current`), the cache views that keep every cached answer with the servers it
+    /// came from. A group of the same name whose servers are defined as before keeps its view, and
+    /// so its cached answers, wherever it now stands in the configuration. Any other group gets a
+    /// view no group in use has, so it can't be answered from another's cache, nor join another's
+    /// question on its way. Reload path only.
+    #[must_use]
+    pub fn keep_views(mut self, new: &Config, running: &Self, current: &Config) -> Self {
+        let kept: Vec<Option<u16>> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let i = *running.by_name.get(&g.name)?;
+                let same = servers(new, &g.name)? == servers(current, &g.name)?;
+                same.then(|| running.views[i])
+            })
+            .collect();
+        self.retired = running
+            .groups
+            .iter()
+            .zip(&running.views)
+            .filter(|(_, v)| !kept.contains(&Some(**v)))
+            .map(|(g, v)| (*v, Arc::downgrade(g)))
+            .collect();
+        // A view comes round again only after 65,535 others, long after its answers are gone
+        // (they are dropped at the reload that retires it).
+        let mut next = running.next_view;
+        self.views = kept
+            .iter()
+            .map(|v| {
+                v.unwrap_or_else(|| {
+                    while next == u16::MAX || running.views.contains(&next) {
+                        next = next.wrapping_add(1);
+                    }
+                    let fresh = next;
+                    next = next.wrapping_add(1);
+                    fresh
+                })
+            })
+            .collect();
+        self.next_view = next;
+        self
+    }
+
+    /// The cache views in use, by the position of their group in the configuration.
+    pub fn views(&self) -> &[u16] {
+        &self.views
+    }
+
     /// Builds upstreams, groups, and routes with the built-in trust roots.
     pub fn from_config(cfg: &Config) -> Result<Self, Vec<String>> {
         Self::from_config_with(cfg, &TlsOptions::default())
@@ -449,7 +534,11 @@ impl Router {
         let routes = routes(cfg, &by_name, &mut errors);
         let default = by_name.get("default").copied();
         if errors.is_empty() {
+            let (views, next_view) = first_views(groups.len());
             Ok(Self {
+                views,
+                next_view,
+                retired: Vec::new(),
                 groups,
                 by_name,
                 routes,
@@ -472,6 +561,9 @@ impl Router {
         let routes = routes(cfg, &self.by_name, &mut errors);
         if errors.is_empty() {
             Ok(Self {
+                views: self.views.clone(),
+                next_view: self.next_view,
+                retired: self.retired.clone(),
                 groups: self.groups.clone(),
                 by_name: self.by_name.clone(),
                 routes,
@@ -550,7 +642,11 @@ impl Router {
             .iter()
             .flat_map(|g| g.members().iter().chain(g.backups()).cloned())
             .collect();
+        let (views, next_view) = first_views(groups.len());
         Self {
+            views,
+            next_view,
+            retired: Vec::new(),
             groups,
             by_name,
             routes: Vec::new(),
@@ -559,12 +655,21 @@ impl Router {
         }
     }
 
-    /// Picks the group for `q` asked by a client in `client_groups`.
-    /// The upstream group behind a cache view from [`Router::select`].
-    pub fn group_by_view(&self, view: u16) -> Option<&Arc<Group>> {
-        self.groups.get(usize::from(view))
+    /// The upstream group behind a cache view from [`Router::select`], also when the view is from
+    /// just before the last reload (REQ: UPS-007, ADR-328): the group it named then, or `None` once
+    /// that one is gone. Never another group.
+    pub fn group_by_view(&self, view: u16) -> Option<Arc<Group>> {
+        match self.views.iter().position(|v| *v == view) {
+            Some(i) => self.groups.get(i).map(Arc::clone),
+            None => self
+                .retired
+                .iter()
+                .find(|(v, _)| *v == view)
+                .and_then(|(_, g)| g.upgrade()),
+        }
     }
 
+    /// Picks the group for `q` asked by a client in `client_groups`.
     pub fn select<S: AsRef<str>>(
         &self,
         q: &Question,
@@ -604,7 +709,7 @@ impl Router {
         let idx = best.map(|(_, t, _)| t).or(self.default)?;
         Some(Selection {
             group: &self.groups[idx],
-            view: u16::try_from(idx).unwrap_or(u16::MAX),
+            view: self.views[idx],
             routed: best.is_some(),
             by_group_upstreams: best.is_some_and(|(_, _, g)| g),
             suffix_labels: best.map_or(0, |(d, _, _)| d),

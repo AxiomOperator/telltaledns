@@ -626,3 +626,63 @@ upstream_group = "lan"
         "the longer explicit route wins"
     );
 }
+
+/// REQ: DNS-006, UPS-007 (ADR-328) — across reloads a cache view stays with the servers its answers
+/// came from: groups that move keep theirs, one whose servers (or backups) change gets a view no
+/// group had, one that is new too, and a view that went out of use names its old group while that
+/// lives, and never another one.
+#[test]
+fn ups_007_cache_views_follow_the_servers_across_reloads() {
+    const U: &str = "[[upstream]]\nname = \"a\"\nurl = \"udp://192.0.2.1\"\n\
+                     [[upstream]]\nname = \"b\"\nurl = \"udp://192.0.2.2\"\n";
+    let group = |name: &str, rest: &str| format!("[[upstream_group]]\nname = \"{name}\"\n{rest}\n");
+    let (a, b) = ("members = [\"a\"]", "members = [\"b\"]");
+    let view = |r: &Router, name: &str| {
+        let i = r.groups().iter().position(|g| g.name == name).unwrap();
+        r.views()[i]
+    };
+    let c0 = config(&format!("{U}{}{}", group("default", a), group("family", b)));
+    let r0 = Router::from_config(&c0).unwrap();
+    assert_eq!(r0.views(), [0, 1], "positions at start");
+
+    // Reordered: the views move with their groups.
+    let c1 = config(&format!("{U}{}{}", group("family", b), group("default", a)));
+    let r1 = Router::from_config(&c1).unwrap().keep_views(&c1, &r0, &c0);
+    assert_eq!(r1.views(), [1, 0]);
+    assert_eq!(r1.group_by_view(1).unwrap().name, "family");
+
+    // `family` asks another server, and a new group comes: views of their own.
+    let c2 = config(&format!(
+        "{U}{}{}{}",
+        group("extra", b),
+        group("family", a),
+        group("default", a)
+    ));
+    let r2 = Router::from_config(&c2).unwrap().keep_views(&c2, &r1, &c1);
+    assert_eq!(view(&r2, "default"), 0);
+    let (family, extra) = (view(&r2, "family"), view(&r2, "extra"));
+    assert!(
+        family > 1 && extra > 1 && family != extra,
+        "{:?}",
+        r2.views()
+    );
+    // A question chosen before that reload still goes to the group it chose.
+    let old = r2.group_by_view(1).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&old, r1.group("family").unwrap()));
+    drop((old, r1));
+    assert!(r2.group_by_view(1).is_none(), "gone, not another group");
+
+    // A backup counts, and so does a server's definition under the same name.
+    let c3 = config(&format!(
+        "{}{}{}{}",
+        U.replace("192.0.2.2", "192.0.2.3"),
+        group("extra", b),
+        group("family", "members = [\"a\"]\nbackup = [\"b\"]"),
+        group("default", a)
+    ));
+    let r3 = Router::from_config(&c3).unwrap().keep_views(&c3, &r2, &c2);
+    assert_eq!(view(&r3, "default"), 0);
+    for name in ["family", "extra"] {
+        assert!(!r2.views().contains(&view(&r3, name)), "{name}");
+    }
+}
