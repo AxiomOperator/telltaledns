@@ -370,7 +370,9 @@ test('dns_018 a zone the config file defines says that saving replaces it; a zon
   await drawer.getByRole('button', { name: 'Check', exact: true }).click();
   await expect(drawer.getByText('this replaces the whole zone.')).toBeVisible();
   await expect.poll(() => sent.map((s) => [s.path, s.dry])).toEqual([['/zones/lab.example.com', true]]);
+  // The records typed above aren't saved: Escape asks first.
   await page.keyboard.press('Escape');
+  await page.getByTestId('drawer-unsaved').getByRole('button', { name: 'Discard' }).click();
   await expect(drawer).toHaveCount(0);
   // The control: a zone made here has none.
   await zones.getByTestId('entry-row').filter({ hasText: 'home.arpa' }).getByRole('button', { name: 'Edit', exact: true }).click();

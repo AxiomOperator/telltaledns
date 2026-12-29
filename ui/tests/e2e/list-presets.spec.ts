@@ -71,6 +71,7 @@ test('api_002 suggested lists: pick from Add list drawer and Customize button', 
   await expect(page.getByRole('textbox', { name: 'Download from', exact: true })).toHaveValue(url + '2');
   await expect(page.getByTestId('preset-description')).toHaveText('Stricter');
   await page.keyboard.press('Escape');
+  await page.getByTestId('drawer-unsaved').getByRole('button', { name: 'Discard' }).click();
 
   // Switch to Suggested lists tab and click Customize… to open the drawer pre-filled.
   await editor.getByTestId('tab-suggested').click();

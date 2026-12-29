@@ -225,7 +225,7 @@ test('obs_010 guided SIEM presets, dynamic fields, and save payload', async ({ p
   await expect(drawer.getByLabel('URL', { exact: true })).toHaveCount(0);
   await drawer.getByRole('button', { name: 'Check', exact: true }).click();
   await drawer.getByRole('button', { name: 'Apply', exact: true }).click();
-  expect(sent).toHaveLength(4);
+  await expect.poll(() => sent.length).toBe(4);
   expect(sent[3].body).toMatchObject({
     type: 'syslog',
     format: 'cef',

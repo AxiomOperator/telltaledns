@@ -194,8 +194,10 @@
   let formError = $state<unknown>(null);
   // REQ: API-002 — the entry as the form was filled from it: a save checks that it is still this.
   let base = 'null';
-  // The draft as the form was opened: one that differs is asked about before Escape throws it away.
+  // The draft as the form was opened: one that differs is asked about before Escape throws it away. Fields may still fill in
+  // their own defaults then, so until someone has touched the form its draft is the one it was opened with.
   let opened = $state('');
+  let touched = $state(false);
   const definitionOf = (e?: S['ConfigEntry']) => JSON.stringify(e?.definition ?? null);
   // The draft the preview is of. One that is changed after its preview is checked again before it can be applied.
   const draft = $derived(editing ? JSON.stringify([editing.name, editing.values, texts]) : '');
@@ -203,6 +205,10 @@
   $effect(() => {
     if (preview && draft !== checked) preview = null;
   });
+  $effect(() => {
+    if (!touched) opened = draft;
+  });
+  const touch = () => (touched = true);
   let activeTab = $state('configured');
   let tablist = $state<HTMLDivElement>();
   let selectedPreset = $state('');
@@ -314,6 +320,7 @@
     base = definitionOf(e);
     resetTexts();
     opened = draft;
+    touched = false;
   }
 
   /** Opens the Add drawer pre-filled with a draft (e.g. customizing a suggested list). */
@@ -328,6 +335,7 @@
     base = definitionOf();
     resetTexts();
     opened = draft;
+    touched = false;
   }
 
   function pickPreset(name: string) {
@@ -576,7 +584,8 @@
       <KeepInGit toml={result.keepInGit} />
       <button onclick={() => (editing = null)}>{t('Done')}</button>
     {:else}
-      <form class="form" onsubmit={check}>
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+      <form class="form" onsubmit={check} oninput={touch} onchange={touch} onclick={touch}>
         <GitopsNotice role={role ?? 'operator'} mode="node" />
         {#if notice}<p class="notice warn small" role="note" data-testid="editor-notice">{notice}</p>{/if}
         {#if editing.entry && entryNotice}

@@ -1352,6 +1352,16 @@ const entriesOf: Record<string, unknown[]> = { router: ROUTERS, group: GROUP_ENT
 const change = (o: Record<string, unknown> = {}) => ({ applied: true, configVersion: 7, impact: 'Changes the configuration as shown.', keepInGit: null, warnings: [], recentQueries: 0, ...o });
 const problemH = (status: number, detail: string, hint: string) => ({ status, json: { type: 'about:blank', title: detail, status, code: 'invalid_request', detail, hint } });
 
+/** Escape on a form with something typed in it: the question it asks, then Discard. */
+async function discard(page: Page) {
+  await page.keyboard.press('Escape');
+  const ask = page.getByTestId('drawer-unsaved');
+  await expect(ask).toBeVisible();
+  expect(await leftovers(page), 'the question about unsaved changes').toEqual([]);
+  await ask.getByRole('button').last().click();
+  await expect(ask).toHaveCount(0);
+}
+
 /** The editors' answers: the entries by kind, a dry run (the name `warn-…` has warnings, `bad-…` is refused), an apply. */
 async function editors(page: Page, failing: { value: boolean } = { value: false }) {
   await page.route('**/api/v1/config/entries?**', (r) => r.fulfill({ json: ITEMS(entriesOf[new URL(r.request().url()).searchParams.get('kind') ?? ''] ?? []) }));
@@ -1534,7 +1544,7 @@ test('api_012 pseudo locale leaves no literal text: lists of every state, shadow
     await expect(page.getByTestId('form-action-result')).toBeVisible();
     expect(await leftovers(page), `the list test: ${what}`).toEqual([]);
   }
-  await page.keyboard.press('Escape');
+  await discard(page);
   await page.locator('[data-testid="editor-list"] button.link:not(.danger)').first().click();
   await expect(page.locator('.drawer form.form').first()).toBeVisible();
   expect(await leftovers(page), 'a list edited').toEqual([]);
@@ -1652,7 +1662,7 @@ test('api_012 pseudo locale leaves no literal text: upstreams, the quality table
     await expect(page.getByTestId('form-action-result')).toBeVisible();
     expect(await leftovers(page), `the upstream test: ${what}`).toEqual([]);
   }
-  await page.keyboard.press('Escape');
+  await discard(page);
   await page.locator('[data-testid="editor-upstream_group"] .head > button').click();
   await page.locator('form.form input.mono').first().fill('bad-group');
   await page.locator('form.form button.primary').click();
