@@ -909,7 +909,11 @@ async fn clu_003_replicas_fetch_only_changed_blobs_and_converge_fast_over_a_wan(
         replica.connected_primary(),
         replica.members().len()
     );
-    assert_eq!(replica.sync_status().fetched, 9);
+    // Counted a moment after the version is applied.
+    wait_until("the fetched files are counted", || {
+        replica.sync_status().fetched == 9
+    })
+    .await;
 
     // Manifest 2: one shard changes; only it is fetched.
     shards[3] = random_blob(512 * 1024, 99);
@@ -3678,7 +3682,11 @@ async fn clu_001_fetch_falls_back_to_the_signed_manifests_primary() {
         "not applied: {:?}",
         f.sync_status().error
     );
-    assert_eq!(f.sync_status().fetched, 1);
+    // Counted a moment after the version is applied.
+    wait_until("the fetched files are counted", || {
+        f.sync_status().fetched == 1
+    })
+    .await;
     assert!(
         f.members().iter().any(|m| m.node_id == p_id && !m.primary),
         "the version was followed, not the member table"
@@ -4383,7 +4391,11 @@ async fn clu_001_the_named_primary_is_tried_before_a_link_to_another_flagged_pri
         "not applied: {:?}",
         f.sync_status().error
     );
-    assert_eq!(f.sync_status().fetched, 1);
+    // Counted a moment after the version is applied.
+    wait_until("the fetched files are counted", || {
+        f.sync_status().fetched == 1
+    })
+    .await;
     // The order itself: the named node first, the link to the other primary after it.
     let named = NamedPrimary::of(&m, &f.identity.registry()).unwrap();
     let urls = f.fetch_urls_for(Some(&named));
