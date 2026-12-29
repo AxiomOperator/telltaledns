@@ -914,7 +914,8 @@ impl Matcher {
             return None;
         }
         let name = Name::from_wire(qname)?;
-        let mut hits: Vec<&CompiledMod> = Vec::new();
+        // Each with how many labels its name has.
+        let mut hits: Vec<(usize, &CompiledMod)> = Vec::new();
         let take = |m: &'_ CompiledMod, labels: usize| {
             m.rewrite
                 && mask.contains(m.list)
@@ -923,7 +924,7 @@ impl Matcher {
         };
         if let Some(s) = &self.snapshot {
             let mods = &self.mods;
-            let mut found: Vec<usize> = Vec::new();
+            let mut found: Vec<(usize, usize)> = Vec::new();
             walk(
                 s.modrules_index.as_fst(),
                 &name,
@@ -935,26 +936,37 @@ impl Matcher {
                     {
                         for (i, m) in mods.iter().enumerate().skip(start).take(count) {
                             if take(m, labels) {
-                                found.push(i);
+                                found.push((labels, i));
                             }
                         }
                     }
                 },
             );
-            hits.extend(found.into_iter().filter_map(|i| mods.get(i)));
+            hits.extend(
+                found
+                    .into_iter()
+                    .filter_map(|(labels, i)| Some((labels, mods.get(i)?))),
+            );
         }
         // An exception (`@@…$dnsrewrite`) turns rewrites off.
-        if hits.is_empty() || hits.iter().any(|m| m.allow) {
+        if hits.is_empty() || hits.iter().any(|(_, m)| m.allow) {
             return None;
         }
-        // Important rules first, then the most specific (exact, deeper) as listed.
-        hits.sort_by_key(|m| std::cmp::Reverse(matches!(m.tier, Tier::ImportantBlock)));
+        // REQ: FLT-005, FLT-014 — important rules first, then the most specific name (the walk goes from the
+        // shortest to the longest), an exact rule before one for the name and all below it, then as listed.
+        hits.sort_by_key(|(labels, m)| {
+            std::cmp::Reverse((
+                matches!(m.tier, Tier::ImportantBlock),
+                *labels,
+                matches!(m.scope, Scope::Exact),
+            ))
+        });
         let actions: Vec<&crate::rewrite::RewriteAction> =
-            hits.iter().filter_map(|m| m.action.as_ref()).collect();
+            hits.iter().filter_map(|(_, m)| m.action.as_ref()).collect();
         if actions.is_empty() {
             return None;
         }
-        Some((crate::rewrite::combine(&actions, qtype), hits[0].list))
+        Some((crate::rewrite::combine(&actions, qtype), hits[0].1.list))
     }
 
     /// Every rule in every list that matches `qname` for this client and

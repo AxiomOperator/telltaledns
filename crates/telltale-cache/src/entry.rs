@@ -391,6 +391,9 @@ pub(crate) fn write(
     let mut flags = header::flags(out)
         .with(FlagBit::Rd, client.rd)
         .with(FlagBit::Aa, false)
+        // REQ: DNS-005 — this resolver offers recursion, whatever the server that was asked does (one that
+        // serves its own zone says no): a stub without RA in its answer looks for another resolver.
+        .with(FlagBit::Ra, true)
         .with(FlagBit::Tc, truncated);
     if !client.ad_ok {
         flags = flags.with(FlagBit::Ad, false);

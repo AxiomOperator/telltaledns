@@ -64,6 +64,9 @@ impl ListMeta {
 /// How [`ListMeta::source`] starts for inline rules (followed by the rules' hash).
 pub(crate) const INLINE_SOURCE_PREFIX: &str = "inline:";
 
+/// How the file of a stored source that couldn't be read ends.
+const BROKEN: &str = ".src.zst.broken";
+
 /// The `lists/` directory.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -128,6 +131,16 @@ impl Store {
         Ok(out)
     }
 
+    /// REQ: FLT-004 — moves the stored source of `name` out of the way if it can't be read (a damaged disk or
+    /// an unclean power-off), so that the list counts as never fetched: it is downloaded again, and the
+    /// other lists compile meanwhile. Returns whether it did.
+    pub fn set_aside_unreadable(&self, name: &str) -> bool {
+        let src = self.src_path(name);
+        src.is_file()
+            && self.read_source(name).is_err()
+            && fs::rename(&src, self.dir.join(format!("{name}{BROKEN}"))).is_ok()
+    }
+
     /// Deletes stored files for lists no longer configured. Returns the names removed.
     pub fn prune(&self, keep: &[&str]) -> Vec<String> {
         let mut removed = Vec::new();
@@ -139,6 +152,7 @@ impl Store {
             let Some(file) = file.to_str() else { continue };
             let Some(name) = file
                 .strip_suffix(".src.zst")
+                .or_else(|| file.strip_suffix(BROKEN))
                 .or_else(|| file.strip_suffix(".meta.json"))
             else {
                 continue;
@@ -189,6 +203,7 @@ mod tests {
         let raw = b"ads.example.com\ntracker.example.net\n".repeat(100);
         store.save_source("a", &raw).unwrap();
         assert_eq!(store.read_source("a").unwrap(), raw);
+        assert!(!store.set_aside_unreadable("a"), "it reads");
 
         let meta = ListMeta {
             source: "https://example.com/a.txt".into(),

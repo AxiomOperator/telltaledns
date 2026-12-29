@@ -1120,6 +1120,37 @@ fn nfr_004_bytes_after_the_last_record_are_dropped() {
     }
 }
 
+/// REQ: DNS-005 — an answer says that recursion is available, also when the server it came from (one
+/// that serves its own zone) said it isn't.
+#[test]
+fn dns_005_answers_say_recursion_is_available() {
+    let req = query_bytes("own.example", rtype::A, None, 9);
+    let q = parse_query(&req).unwrap();
+    let client = Client::from_query(&q, None);
+    let mut resp = [0u8; 512];
+    let mut b = ResponseBuilder::new(&q, &mut resp, rcode::NOERROR).unwrap();
+    b.answer_a(300, Ipv4Addr::new(192, 0, 2, 1)).unwrap();
+    let len = b.finish(None).unwrap();
+    resp[3] &= 0x7f; // RA off
+    assert!(!summarize(&resp[..len]).unwrap().header.flags.ra());
+    let mut out = [0u8; 512];
+    let n = Cache::render(&q, &resp[..len], &client, &mut out).unwrap();
+    assert!(
+        summarize(&out[..n]).unwrap().header.flags.ra(),
+        "as it comes"
+    );
+    let cache = Cache::new(CachePolicy::default());
+    let now = Instant::now();
+    cache.insert(&key(&q), &q, &resp[..len], now).unwrap();
+    let Lookup::Hit { len, .. } = cache.get(&key(&q), &q.qname, &client, now, &mut out) else {
+        panic!("cached but missed");
+    };
+    assert!(
+        summarize(&out[..len]).unwrap().header.flags.ra(),
+        "from the cache"
+    );
+}
+
 /// REQ: DNS-005, DNS-006 — a cached answer larger than the caller's buffer (a UDP worker's
 /// 4 KiB) is served truncated from the cache: TC=1, the client's question and OPT, no
 /// records. It is a hit, not a miss that resolves the name upstream again.

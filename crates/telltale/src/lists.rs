@@ -274,6 +274,9 @@ const MAX_REGEX_LOGGED: usize = 20;
 const KEEP_SNAPSHOTS: usize = 3;
 /// Changes arriving together (several lists updated in one refresh) compile once.
 const DEBOUNCE: Duration = Duration::from_secs(2);
+/// How long a compile waits for a new copy of a stored list that could not be read, before it goes on
+/// without that list.
+const REFETCH: Duration = Duration::from_secs(60);
 
 impl CompileSettings {
     fn from_config(cfg: &Config) -> Self {
@@ -369,6 +372,9 @@ fn up_to_date(
         })
 }
 
+/// What a compile gives: its report and directory, or nothing when nothing changed.
+type Compile = Result<Option<(CompileReport, PathBuf)>, String>;
+
 /// What gets a compile's matcher before its snapshot is finished, with the snapshot's directory.
 type LiveFn<'a> = &'a dyn Fn(Matcher, &Path);
 
@@ -381,7 +387,7 @@ fn compile_if_changed(
     specs: &[CompileSpec],
     force: bool,
     live: Option<LiveFn<'_>>,
-) -> Result<Option<(CompileReport, PathBuf)>, String> {
+) -> Compile {
     let inputs = gather(store, specs);
     // Nothing downloaded yet (first start): wait for the fetcher rather than publish an
     // empty snapshot.
@@ -694,6 +700,40 @@ fn serve_newest(settings: &CompileSettings, publisher: &Publisher, shared: &List
     }
 }
 
+/// One pass of [`compile_loop`]: compiles if something changed. Also returns the lists whose stored
+/// sources turned out unreadable; those were set aside.
+async fn compile_once(
+    store: Store,
+    settings: CompileSettings,
+    specs: Arc<Vec<CompileSpec>>,
+    publisher: Publisher,
+) -> (Compile, Vec<String>) {
+    // A dedicated thread, not tokio's blocking pool: compiling lowers its thread's
+    // priority, and pool threads are reused for other work.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("telltale-compile".into())
+        .spawn(move || {
+            let live = move |m: Matcher, dir: &Path| publisher.activate_live(m, dir);
+            let r = compile_if_changed(&store, &settings, &specs, false, Some(&live));
+            // REQ: FLT-004 — one stored list that can't be read must not stop the others for good.
+            let broken = if r.is_err() {
+                let names = specs.iter().map(|s| s.name.clone());
+                names.filter(|n| store.set_aside_unreadable(n)).collect()
+            } else {
+                Vec::new()
+            };
+            let _ = tx.send((r, broken));
+        });
+    let failed = |e: String| (Err(e), Vec::new());
+    match spawned {
+        Ok(_) => rx
+            .await
+            .unwrap_or_else(|_| failed("compile thread exited without a result".to_owned())),
+        Err(e) => failed(format!("cannot start compile thread: {e}")),
+    }
+}
+
 /// Recompiles whenever stored list content or the list configuration changes, and publishes
 /// every new snapshot to the pipeline.
 async fn compile_loop(
@@ -713,30 +753,9 @@ async fn compile_loop(
         if publisher.generation.load(Ordering::SeqCst) > 0 {
             settings2.threads = settings.live_threads;
         }
-        // A dedicated thread, not tokio's blocking pool: compiling lowers its thread's
-        // priority, and pool threads are reused for other work.
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let live_pub = publisher.clone();
-        let spawned = std::thread::Builder::new()
-            .name("telltale-compile".into())
-            .spawn(move || {
-                let live = move |m: Matcher, dir: &Path| live_pub.activate_live(m, dir);
-                let _ = tx.send(compile_if_changed(
-                    &store2,
-                    &settings2,
-                    &current,
-                    false,
-                    Some(&live),
-                ));
-            });
-        let result = match spawned {
-            Ok(_) => rx
-                .await
-                .map_err(|_| "compile thread exited without a result".to_owned()),
-            Err(e) => Err(format!("cannot start compile thread: {e}")),
-        };
+        let (result, broken) = compile_once(store2, settings2, current, publisher.clone()).await;
         match result {
-            Ok(Ok(Some((report, dir)))) => {
+            Ok(Some((report, dir))) => {
                 publisher.publish(dir.clone());
                 // REQ: OBS-033 — a marker when the rules changed (a forced compile of the
                 // same lists writes none).
@@ -785,17 +804,25 @@ async fn compile_loop(
                     manifest: report.manifest,
                 });
             }
-            Ok(Ok(None)) => {}
+            Ok(None) => {}
             // REQ: FLT-004 — a failed compile keeps the previous snapshot.
-            Ok(Err(e)) | Err(e) => {
+            Err(e) => {
                 publisher.revert_live();
                 error!("list compile failed; keeping the previous snapshot: {e}");
             }
+        }
+        // The previous snapshot still has the damaged lists: wait for new copies of them before
+        // compiling without them.
+        let without = !broken.is_empty();
+        if without {
+            error!(lists = ?broken, "the stored copy of these lists can't be read: downloading them again");
+            shared.fetcher.fetch_again(&broken);
         }
         tokio::select! {
             r = changed.changed() => if r.is_err() { return },
             r = specs.changed() => if r.is_err() { return },
             () = publisher.unusable.notified() => {}
+            () = tokio::time::sleep(REFETCH), if without => {}
         }
         tokio::time::sleep(DEBOUNCE).await;
     }
@@ -1112,6 +1139,61 @@ mod tests {
             lists.stop();
             assert_eq!(served(&pipeline), Some(version), "{torn}: filtering again");
         }
+    }
+
+    /// REQ: FLT-004 — a stored list that can't be read is taken from its source again, and a change to the
+    /// configuration made meanwhile still gets its rules. Before: every later compile failed on it.
+    #[tokio::test]
+    async fn flt_004_a_damaged_stored_list_does_not_stop_later_compiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let start = |more: &str| {
+            let cfg = telltale_config::Loader::new()
+                .toml_str(
+                    "t",
+                    format!(
+                        "[node]\ndata_dir = {:?}\n[[list]]\nname = \"ads\"\nrules = [\"||ads.example.com^\"]\n{more}",
+                        tmp.path()
+                    ),
+                )
+                .load()
+                .unwrap()
+                .config;
+            let p = Pipeline::new(
+                crate::pipeline::Settings::default(),
+                Arc::new(telltale_cache::Cache::new(
+                    telltale_cache::CachePolicy::default(),
+                )),
+                Arc::new(telltale_upstream::Router::default()),
+                crate::pipeline::Policy::open(),
+            );
+            let l = Lists::start(&cfg, &p).unwrap();
+            (p, l)
+        };
+        let lists_in = |p: &Pipeline| {
+            p.filter
+                .load()
+                .as_ref()
+                .and_then(|f| f.matcher.snapshot().map(|s| s.manifest.lists.len()))
+        };
+        let wait = async |p: &Pipeline, n: usize| {
+            for _ in 0..200 {
+                if lists_in(p) == Some(n) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        let (p, lists) = start("");
+        assert!(wait(&p, 1).await);
+        lists.stop();
+        let stored = tmp.path().join("lists/ads.src.zst");
+        std::fs::write(&stored, b"torn").unwrap();
+
+        let (p, lists) = start("[[list]]\nname = \"more\"\nrules = [\"||more.example.com^\"]\n");
+        assert!(wait(&p, 2).await, "both lists: {:?}", lists_in(&p));
+        lists.stop();
+        assert!(tmp.path().join("lists/ads.src.zst.broken").is_file());
     }
 
     /// REQ: FLT-010, FLT-012 — a service blocked only by a schedule starts the compiler: without

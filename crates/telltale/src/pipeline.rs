@@ -1982,8 +1982,16 @@ impl Pipeline {
                 }
             }
         }
-        b.finish(response_edns(&oq, self.settings.edns_payload, None))
-            .ok()
+        let len = b
+            .finish(response_edns(&oq, self.settings.edns_payload, None))
+            .ok()?;
+        // REQ: DNS-005 — the target's answer was cut short: this one is too, so the client asks over TCP.
+        let flags = telltale_proto::header::flags(resp);
+        if flags.tc() {
+            let own = telltale_proto::header::flags(out).with(telltale_proto::FlagBit::Tc, true);
+            telltale_proto::header::set_flags(out, own);
+        }
+        Some(len)
     }
 
     /// `spec/03` §3 steps 2–4: access, rate limit, loop tag, ANY, special names. Returns the
@@ -5071,6 +5079,52 @@ groups = ["kids"]
             ),
             "the exception"
         );
+    }
+
+    /// REQ: FLT-005, FLT-014 (ADR-095) — of several rewrites the one for the longest name decides, wherever
+    /// it is listed; `$important` still comes first.
+    #[test]
+    fn flt_014_the_most_specific_dnsrewrite_wins() {
+        let p = pipeline_with(
+            UPSTREAM,
+            "||wide.example^$dnsrewrite=first.example\n||a.wide.example^$dnsrewrite=second.example\n\
+             ||imp.example^$important,dnsrewrite=first.example\n||a.imp.example^$dnsrewrite=second.example\n",
+        );
+        cache_a(&p, "first.example", Ipv4Addr::new(198, 51, 100, 1));
+        cache_a(&p, "second.example", Ipv4Addr::new(198, 51, 100, 2));
+        for (name, last) in [
+            ("b.wide.example", 1),
+            ("x.a.wide.example", 2),
+            ("a.imp.example", 1),
+        ] {
+            let r = ask_from(&p, "10.0.0.5", name, rtype::A);
+            assert!(contains(&r, &[198, 51, 100, last]), "{name}");
+        }
+    }
+
+    /// REQ: DNS-005, FLT-011 — a safe-search answer made from a target's answer that was cut short says so.
+    #[test]
+    fn dns_005_a_truncated_safe_search_target_stays_truncated() {
+        let p = pipeline_with(UPSTREAM, "||nothing.example^\n");
+        let target = NameBuf::from_presentation("forcesafesearch.google.com").unwrap();
+        let orig = query("www.google.com", rtype::A, false);
+        let treq = query("forcesafesearch.google.com", rtype::A, false);
+        let tq = parse_query(&treq).unwrap();
+        for tc in [false, true] {
+            let mut resp = [0u8; 512];
+            let len = ResponseBuilder::new(&tq, &mut resp, rcode::NOERROR)
+                .unwrap()
+                .finish(None)
+                .unwrap();
+            if tc {
+                resp[2] |= 0x02;
+            }
+            let mut out = [0u8; 512];
+            let n = p
+                .safe_search_answer(&orig, &target, &resp[..len], &mut out)
+                .unwrap();
+            assert_eq!(summarize(&out[..n]).unwrap().header.flags.tc(), tc);
+        }
     }
 
     /// REQ: DNS-016 (T9.10) — the exclusion set: an excluded (or IPv4-mapped) AAAA counts as

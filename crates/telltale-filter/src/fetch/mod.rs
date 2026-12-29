@@ -290,6 +290,17 @@ impl Fetcher {
         self.refresh_now.notify_one();
     }
 
+    /// REQ: FLT-004 — takes lists whose stored copies were set aside
+    /// ([`Store::set_aside_unreadable`]) from their sources again, now: what is remembered of a copy that
+    /// is gone would make the new one look unchanged.
+    pub fn fetch_again(&self, names: &[String]) {
+        self.metas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|n, _| !names.contains(n));
+        self.request_refresh();
+    }
+
     fn meta(&self, name: &str) -> ListMeta {
         let mut metas = self.metas.lock().unwrap_or_else(PoisonError::into_inner);
         metas

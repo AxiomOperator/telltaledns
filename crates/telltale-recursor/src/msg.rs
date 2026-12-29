@@ -403,7 +403,9 @@ pub fn classify(
         return Outcome::Lame;
     }
     let (records, last, done) = chain(&p.answer, qname, qtype, zone);
-    if p.rcode == rcode::NXDOMAIN {
+    // REQ: DNS-012 — the rcode is about the chain's last name (RFC 6604): one outside `zone` isn't this
+    // server's to deny, so it is looked up where it lives (below).
+    if p.rcode == rcode::NXDOMAIN && last.is_subdomain_of(zone) {
         return Outcome::NxDomain {
             chain: records,
             authority: negative(&p.authority, zone),
@@ -599,6 +601,35 @@ mod tests {
 
     fn proof(p: &Parsed, qname: &str, dnssec_ok: bool) -> Vec<Rr> {
         proof_in(p, qname, &n("example.com"), dnssec_ok)
+    }
+
+    /// REQ: DNS-012 (RFC 6604) — a server's NXDOMAIN is about the last name of the chain: when that is outside
+    /// its zone the name is looked up where it lives; inside it, the denial stands.
+    #[test]
+    fn dns_012_nxdomain_for_a_target_outside_the_zone_is_not_believed() {
+        let to = |target: &str| Parsed {
+            rcode: rcode::NXDOMAIN,
+            aa: true,
+            answer: vec![rr(
+                "www.example.com",
+                rtype::CNAME,
+                n(target).as_wire().to_vec(),
+            )],
+            authority: Vec::new(),
+            additional: Vec::new(),
+        };
+        let of =
+            |p: &Parsed| classify(p, &n("www.example.com"), rtype::A, &n("example.com"), false);
+        match of(&to("www.elsewhere.net")) {
+            Outcome::Answer { records, next, .. } => {
+                assert_eq!((records.len(), next), (1, Some(n("www.elsewhere.net"))));
+            }
+            o => panic!("believed: {o:?}"),
+        }
+        assert!(matches!(
+            of(&to("gone.example.com")),
+            Outcome::NxDomain { .. }
+        ));
     }
 
     /// REQ: DNS-011, DNS-012, UPS-012 (ADR-312, RFC 4035 section 5.3.2) — a signature's labels

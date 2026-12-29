@@ -1593,14 +1593,29 @@ impl Federated {
     /// The in-scope members that aren't connected, by site (or ID). A witness has nothing to
     /// read, so it's never missing from a read.
     fn unconnected(&self) -> Vec<String> {
-        let witnesses = self.cluster.witnesses();
-        self.cluster
-            .members()
-            .into_iter()
+        let registry = self.cluster.identity.registry();
+        let members = self.cluster.members();
+        let down = members
+            .iter()
             .filter(|m| {
-                !m.connected && self.in_scope(&m.node_id) && !witnesses.contains(&m.node_id)
+                !m.connected && !registry.iter().any(|n| n.witness && n.node_id == m.node_id)
             })
-            .map(|m| if m.site.is_empty() { m.node_id } else { m.site })
+            .map(|m| (&m.node_id, &m.site));
+        // REQ: CLU-002, CLU-004 — and the nodes of the registry not heard from since this one started:
+        // what they hold is missing as well. (A resolver pod's entry may be of one that is long gone.)
+        let me = &self.cluster.identity.meta.node_id;
+        let unheard = registry
+            .iter()
+            .filter(|n| {
+                !n.witness
+                    && !n.ephemeral
+                    && n.node_id != *me
+                    && !members.iter().any(|m| m.node_id == n.node_id)
+            })
+            .map(|n| (&n.node_id, &n.site));
+        down.chain(unheard)
+            .filter(|(id, _)| self.in_scope(id))
+            .map(|(id, site)| if site.is_empty() { id } else { site }.clone())
             .collect()
     }
 
@@ -7699,6 +7714,31 @@ mod bridge_tests {
             .filter(|&(_, count)| count > 0)
             .collect();
         assert_eq!(refused, [], "nothing was refused");
+    }
+
+    // REQ: CLU-002, CLU-004 — a node of the registry that hasn't been heard from since this one started is
+    // missing from a read like one that was lost; a resolver pod's old entry isn't. Before: it wasn't listed,
+    // so half of the cluster's statistics read as all of them.
+    #[test]
+    fn clu_002_a_node_not_heard_from_since_the_start_is_missing() {
+        let n = three_nodes();
+        let handle = n.rt.handle().clone();
+        let _in = handle.enter();
+        let limiter: &'static bridge::Limiter =
+            Box::leak(Box::new(bridge::Limiter::with_budget(8, 4)));
+        let fed = n.federated(limiter);
+        let id = &n.primary.identity;
+        let mut registry = id.registry();
+        for (node, ephemeral) in [("n-cellar", false), ("n-old-pod", true)] {
+            let mut r = registry[0].clone();
+            r.node_id = node.to_owned();
+            r.site = node.trim_start_matches("n-").to_owned();
+            r.ephemeral = ephemeral;
+            registry.push(r);
+        }
+        id.save_registry(&registry).unwrap();
+        fed.top(TopKind::Domains, Hour::Current, 10, None);
+        assert_eq!(fed.missing_nodes(), ["cellar"]);
     }
 
     // REQ: CLU-002, FLT-009, DNS-006 (ADR-056) — what every node is asked to do or to list, pausing
