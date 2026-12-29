@@ -688,15 +688,21 @@ function cost(f: () => unknown, reps = 10, k = 7) {
 test('api_013 the agreement rule stays linear on hostile input', () => {
   // Four times the input costs at most about six times as much, against the same shape at a quarter of the size
   // in the same run: as the browser runs the rule for a pack (no positions) and as the check script does.
+  // Another program can slow one of the two timings, so a ratio over the limit is measured again, twice at most;
+  // a rule that isn't linear gives about 16 each time.
   for (const [name, shape] of Object.entries(SHAPES)) {
     const [e1, t1] = shape(1000);
     const [e4, t4] = shape(4000);
     for (const o of [{ positions: false }, {}]) {
       agree(e1, t1, o);
-      const ratio = cost(() => agree(e4, t4, o)) / cost(() => agree(e1, t1, o));
+      const limit = o.positions === false ? 6 : 10;
+      let ratio = Infinity;
+      for (let i = 0; i < 3 && ratio >= limit; i++) {
+        ratio = Math.min(ratio, cost(() => agree(e4, t4, o)) / cost(() => agree(e1, t1, o)));
+      }
       console.log(`DVP_LINEAR ${name}${o.positions === false ? '' : ' (with positions)'}: x${ratio.toFixed(1)} for x4`);
       // The check script places each finding by a search from the start: a term that grows faster on these shapes.
-      expect(ratio, `${name}${o.positions === false ? '' : ' (with positions)'}`).toBeLessThan(o.positions === false ? 6 : 10);
+      expect(ratio, `${name}${o.positions === false ? '' : ' (with positions)'}`).toBeLessThan(limit);
     }
   }
 });
