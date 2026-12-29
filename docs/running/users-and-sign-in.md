@@ -42,6 +42,8 @@ allow_insecure_basic = false
 
 **Busy:** checking a password takes about 19 MiB of memory, so at most four checks run at once. Beyond that a sign-in (or an uncached HTTP Basic request) is answered 503 with `Retry-After: 1`, which doesn't count as a failed sign-in. A burst of sign-in attempts can't run the node out of memory, so DNS keeps answering.
 
+**Connections:** the API and metrics listeners each hold up to 256 connections. The last 32 are kept for addresses that hold fewer than four, so one device that opens many can't keep health probes or other people out. Addresses outside `allowed_networks` get a 403 and take none of the 256.
+
 **Prometheus:** the metrics listener (`:9153`) is unchanged: no sign-in, limited to `allowed_networks`. `/metrics` on the API port needs a viewer token or Basic.
 
 Users, sessions, and tokens are kept in `<data_dir>/state.db` (SQLite). If it can't be opened, the API stays off and DNS keeps answering.

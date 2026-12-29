@@ -432,9 +432,14 @@ async fn ops_014_ctl_upgrade_works_with_an_agent_token() {
         }),
         Arc::clone(&auth),
     );
-    let addr = crate::http::serve("127.0.0.1:0".parse().unwrap(), app, std::future::pending())
-        .await
-        .unwrap();
+    let addr = crate::http::serve(
+        "127.0.0.1:0".parse().unwrap(),
+        app,
+        Arc::new(|_| true),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
     let base = format!("http://{addr}");
     // The reads: the run gets to the pre-flight, which finds the update service off.
     let e = run(
@@ -791,9 +796,14 @@ async fn settings_node(
         }),
         Arc::clone(&auth),
     );
-    let addr = crate::http::serve("127.0.0.1:0".parse().unwrap(), app, std::future::pending())
-        .await
-        .unwrap();
+    let addr = crate::http::serve(
+        "127.0.0.1:0".parse().unwrap(),
+        app,
+        Arc::new(|_| true),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
     (
         format!("http://{addr}"),
         format!("tt_{id}_{secret}"),
@@ -2037,9 +2047,14 @@ async fn api_018_ctl_import_devices_says_when_the_node_is_older() {
             }
         }),
     );
-    let addr = crate::http::serve("127.0.0.1:0".parse().unwrap(), app, std::future::pending())
-        .await
-        .unwrap();
+    let addr = crate::http::serve(
+        "127.0.0.1:0".parse().unwrap(),
+        app,
+        Arc::new(|_| true),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
     let api = Api {
         client: client(None).unwrap(),
         base: format!("http://{addr}"),

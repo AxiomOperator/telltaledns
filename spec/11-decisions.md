@@ -7510,3 +7510,18 @@ REQ: UPS-001, UPS-008, UPS-009, NFR-004.
 **Consequences:** records can outlive `retention_days` by a day after a jump or a long stop, and longer on a machine that is suspended every day (a resume counts as a step). A clock that stays wrong for more than a day still expires them. For the owner: shipped logs could follow the same rule by amending ADR-299.
 
 REQ: OBS-003, OBS-004, API-006.
+
+## ADR-333 — The last connections of an HTTP listener are for addresses that hold few (Proposed)
+
+**Context:** NFR-001, API-003, OPS-009. The API listener (plain or HTTPS) and the metrics listener each hold at most 256 connections, taken in order of arrival, before the address is checked against `[access] allowed_networks`. One device that opened 256 and sent nothing kept everyone out for 30 s at a time, and could go on. `telltale health` and a Kubernetes probe were kept out too, so the node was restarted although DNS was fine.
+
+**Decision:** an address outside `allowed_networks` takes none of the 256; 16 more places are held for such addresses, which still get their 403. The last 32 of the 256 are only for addresses that hold fewer than four connections.
+
+**Alternatives:**
+- *A fixed limit for each address:* a reverse proxy, or a home behind one address, needs more than a small limit, and a large one doesn't keep places free.
+- *Close connections from addresses that aren't allowed without an answer:* the 403 is how people find out that `allowed_networks` leaves them out.
+- *A listener of its own for probes:* one more port to open and to document in every deployment.
+
+**Consequences:** one address gets at most 224 connections. A proxy in front of the API counts as one address. Nine or more allowed addresses together can still fill a listener.
+
+REQ: NFR-001, API-003, OPS-009.

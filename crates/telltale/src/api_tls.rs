@@ -26,7 +26,9 @@ use telltale_api::auth::routes::TlsConnection;
 use telltale_config::{ApiTls, Config};
 use telltale_net::CertStore;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
+
+use crate::http_places::Places;
 
 /// How long a connection may take to send its first byte, and then to finish the TLS handshake.
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -63,7 +65,8 @@ pub(crate) async fn serve(
     tls: &ApiTlsSetup,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> io::Result<SocketAddr> {
-    serve_with_limits(addr, app, tls, MAX_HTTP_CONNS, HEADERS, shutdown).await
+    let places = Places::new(MAX_HTTP_CONNS, Arc::clone(&tls.allowed));
+    serve_with_limits(addr, app, tls, places, HEADERS, shutdown).await
 }
 
 /// Serves `app` over TLS (and plain-HTTP redirect) with an explicit connection cap and header
@@ -72,7 +75,7 @@ pub(crate) async fn serve_with_limits(
     addr: SocketAddr,
     app: HttpRouter,
     tls: &ApiTlsSetup,
-    max_conns: usize,
+    places: Arc<Places>,
     header_timeout: Duration,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> io::Result<SocketAddr> {
@@ -82,7 +85,6 @@ pub(crate) async fn serve_with_limits(
     if !tls.self_signed {
         crate::server::watch_cert(Arc::clone(&tls.store));
     }
-    let slots = Arc::new(Semaphore::new(max_conns.max(1)));
     let (stop_tx, stop) = watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;
@@ -109,8 +111,8 @@ pub(crate) async fn serve_with_limits(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
-            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-                tracing::debug!(%peer, max_conns, "api_tls: connection limit reached; closing");
+            let Some(place) = places.enter(peer.ip()) else {
+                tracing::debug!(%peer, "api_tls: connection limit reached; closing");
                 drop(tcp);
                 continue;
             };
@@ -118,7 +120,7 @@ pub(crate) async fn serve_with_limits(
             let local_ip = tcp.local_addr().map_or_else(|_| bound.ip(), |a| a.ip());
             let cfg = base.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                let _place = place;
                 let _ = connection(tcp, peer, local_ip, cfg).await;
             });
         }
@@ -991,7 +993,7 @@ mod tests {
             cfg.api.listen,
             app.clone(),
             &tls,
-            2,
+            Places::new(2, Arc::new(|_| true)),
             Duration::from_secs(5),
             async {
                 let _ = stop_rx.await;
@@ -1046,7 +1048,7 @@ mod tests {
             cfg.api.listen,
             app,
             &tls,
-            8,
+            Places::new(8, Arc::new(|_| true)),
             Duration::from_millis(150),
             async {
                 let _ = stop_rx2.await;

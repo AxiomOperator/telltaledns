@@ -2319,7 +2319,7 @@ async fn nfr_001_f03_plain_http_caps_connections_and_times_out_slow_headers() {
     let addr = serve_with_limits(
         "127.0.0.1:0".parse().unwrap(),
         app.clone(),
-        2,
+        crate::http_places::Places::new(2, Arc::new(|_| true)),
         Duration::from_secs(5),
         async {
             let _ = stop_rx.await;
@@ -2374,7 +2374,7 @@ async fn nfr_001_f03_plain_http_caps_connections_and_times_out_slow_headers() {
     let slow_addr = serve_with_limits(
         "127.0.0.1:0".parse().unwrap(),
         app,
-        8,
+        crate::http_places::Places::new(8, Arc::new(|_| true)),
         Duration::from_millis(150),
         async {
             let _ = stop_rx2.await;

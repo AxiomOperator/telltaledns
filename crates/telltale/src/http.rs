@@ -18,6 +18,7 @@ use axum::routing::get;
 use telltale_cache::Cache;
 use telltale_filter::fetch::{Fetcher, ListMeta};
 
+use crate::http_places::{Allowed, Places};
 use crate::lists::ListsShared;
 use telltale_net::{DohStats, TcpStats, WorkerStats};
 use telltale_telemetry::Metrics;
@@ -284,13 +285,21 @@ pub(crate) const MAX_HTTP_CONNS: usize = 256;
 /// (matching `api_tls`).
 pub(crate) const HTTP_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Serves `app` until `shutdown` resolves.
+/// REQ: OPS-009 — whether an address is in `[access] allowed_networks`, as they are now.
+pub(crate) fn allowed_by(src: &Arc<Sources>) -> Allowed {
+    let src = Arc::clone(src);
+    Arc::new(move |ip| telltale_policy::is_allowed(&src.config.load().access.allowed_networks, ip))
+}
+
+/// Serves `app` until `shutdown` resolves; `allowed` says which addresses may use it.
 pub(crate) async fn serve(
     addr: SocketAddr,
     app: HttpRouter,
+    allowed: Allowed,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<SocketAddr> {
-    serve_with_limits(addr, app, MAX_HTTP_CONNS, HTTP_HEADER_TIMEOUT, shutdown).await
+    let places = Places::new(MAX_HTTP_CONNS, allowed);
+    serve_with_limits(addr, app, places, HTTP_HEADER_TIMEOUT, shutdown).await
 }
 
 /// Serves `app` over HTTP/1.1 with a concurrent connection cap, header read timeout,
@@ -298,7 +307,7 @@ pub(crate) async fn serve(
 pub(crate) async fn serve_with_limits(
     addr: SocketAddr,
     app: HttpRouter,
-    max_conns: usize,
+    places: Arc<Places>,
     header_timeout: std::time::Duration,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<SocketAddr> {
@@ -310,7 +319,7 @@ pub(crate) async fn serve_with_limits(
     use hyper::service::Service as _;
     use hyper_util::rt::{TokioIo, TokioTimer};
     use hyper_util::service::TowerToHyperService;
-    use tokio::sync::{Semaphore, watch};
+    use tokio::sync::watch;
 
     async fn stopped(stop: &mut watch::Receiver<bool>) {
         let _ = stop.wait_for(|s| *s).await;
@@ -318,7 +327,6 @@ pub(crate) async fn serve_with_limits(
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
-    let slots = Arc::new(Semaphore::new(max_conns.max(1)));
     let (stop_tx, stop) = watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;
@@ -336,15 +344,15 @@ pub(crate) async fn serve_with_limits(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
-            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-                tracing::debug!(%peer, max_conns, "http: connection limit reached; closing");
+            let Some(place) = places.enter(peer.ip()) else {
+                tracing::debug!(%peer, "http: connection limit reached; closing");
                 drop(tcp);
                 continue;
             };
             let _ = tcp.set_nodelay(true);
             let (app, mut conn_stop) = (app.clone(), stop.clone());
             tokio::spawn(async move {
-                let _permit = permit;
+                let _place = place;
                 let svc =
                     hyper::service::service_fn(move |mut req: axum::http::Request<Incoming>| {
                         let app = TowerToHyperService::new(app.clone());

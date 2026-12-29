@@ -32,6 +32,7 @@ mod health;
 mod health_overview;
 mod host;
 mod http;
+mod http_places;
 mod identify;
 mod import;
 mod kubernetes;

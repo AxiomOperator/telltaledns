@@ -1731,7 +1731,7 @@ async fn start_http(
     if cfg.telemetry.metrics.enabled {
         let addr = cfg.telemetry.metrics.listen;
         let app = http::router(Arc::clone(sources));
-        let bound = http::serve(addr, app, stopped(stop.clone()))
+        let bound = http::serve(addr, app, http::allowed_by(sources), stopped(stop.clone()))
             .await
             .map_err(|e| io::Error::new(e.kind(), format!("metrics {addr}: {e}")))?;
         info!(addr = %bound, "serving /metrics, /healthz, /readyz, /livez");
@@ -1782,7 +1782,7 @@ async fn start_http(
         };
         let bound = match &tls {
             Some(t) => crate::api_tls::serve(addr, app, t, stopped(stop.clone())).await,
-            None => http::serve(addr, app, stopped(stop.clone())).await,
+            None => http::serve(addr, app, http::allowed_by(sources), stopped(stop.clone())).await,
         }
         .map_err(|e| io::Error::new(e.kind(), format!("api {addr}: {e}")))?;
         let scheme = if tls.is_some() { "https" } else { "http" };
