@@ -26,8 +26,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Build site (injects partials, renders standards, checks coverage + links)
         run: python3 site/build.py
@@ -45,11 +45,11 @@ jobs:
             printf '<!doctype html><meta charset="utf-8"><title>Test coverage</title><p>No coverage report yet: the nightly workflow makes one.</p>\n' > site/_site/coverage/index.html
           fi
       - name: Lighthouse (all categories >= 0.9)
-        uses: treosh/lighthouse-ci-action@v13
+        uses: treosh/lighthouse-ci-action@f7fbad214a576787230bb9581f4137bc3cbef008 # v13
         with:
           configPath: site/lighthouserc.json
           uploadArtifacts: true
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with: { path: site/_site }
 
   deploy:
@@ -60,4 +60,4 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - id: deploy
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

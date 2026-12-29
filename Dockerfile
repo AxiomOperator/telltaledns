@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # REQ: OPS-001 — multi-arch image: FROM scratch + one static musl binary + a compact zoneinfo, running
 # as 65532:65532 (spec/08 §2). There is no CA bundle: every TLS client verifies against the Mozilla
 # roots compiled in with webpki-roots, and none reads the system store (NFR-001, ADR-168). The
@@ -9,12 +9,12 @@
 #   docker buildx build --load -t telltale:dev .                       # host arch only
 #   docker buildx build --build-arg PROFILE=bench-fast --load -t telltale:dev .   # quick local build
 
-ARG RUST_VERSION=1.99.0
-ARG NODE_VERSION=24
+# REQ: NFR-005 — the base images are pinned by digest (the tag before it is for people and Dependabot,
+# which moves both): the same commit builds on the same bytes.
 
 # REQ: API-005 — the web UI is built once (it's platform-independent) and embedded in the
 # binary (ADR-009). No Node in the final image.
-FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-bookworm-slim AS ui
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS ui
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -23,7 +23,7 @@ COPY ui/ ./
 COPY docs/help/topics.json /docs/help/topics.json
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-slim-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1.99.0-slim-bookworm@sha256:2c3a22f0a5533ea2dd5a16627bc841228151faa2d4de2644ac9987e4a2f1f2fa AS build
 ARG TARGETARCH
 ARG TARGETVARIANT
 ARG PROFILE=release

@@ -88,8 +88,8 @@ updates:
       actions:
         update-types: [minor, patch]
     ignore:
-      # The ref after the @ is the Rust version to install (the workflows pin it, with
-      # rust-toolchain.toml), not the action's own version.
+      # It has no versions, only branches: its commit is pinned like the others', and moved by hand
+      # with the Rust version (`toolchain:` in the workflows, and rust-toolchain.toml).
       - dependency-name: "dtolnay/rust-toolchain"
 
   # The image's base images.
