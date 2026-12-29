@@ -417,3 +417,37 @@ fn api_007_a_settings_file_nested_beyond_the_limit_is_an_error() {
         "{said}"
     );
 }
+
+// REQ: API-007 — a DHCP reservation names a device that had its groups in Pi-hole through a
+// network client: the new client keeps them (the narrowest network's), and one outside every
+// network has none of its own.
+#[test]
+fn api_007_a_reservation_keeps_its_networks_groups() {
+    let mut e = v5_entries();
+    e.insert(
+        "client.json".into(),
+        br#"[{"id":1,"ip":"192.168.0.0\/16","comment":"house"},
+             {"id":2,"ip":"192.168.1.0\/24","comment":"kids net"}]"#
+            .to_vec(),
+    );
+    e.insert(
+        "client_by_group.json".into(),
+        br#"[{"client_id":1,"group_id":0},{"client_id":2,"group_id":1}]"#.to_vec(),
+    );
+    e.insert(
+        "04-pihole-static-dhcp.conf".into(),
+        b"dhcp-host=aa:bb:cc:dd:ee:01,192.168.1.50,tablet\n\
+          dhcp-host=aa:bb:cc:dd:ee:02,192.168.2.50,desk\n\
+          dhcp-host=aa:bb:cc:dd:ee:03,10.0.0.5,printer\n"
+            .to_vec(),
+    );
+    let im = convert(&Source::from_entries(e).unwrap(), "teleporter.tar.gz").unwrap();
+    let cfg = load(&im.toml);
+    let groups = |n: &str| {
+        let c = cfg.client.iter().find(|c| c.name.as_str() == n).unwrap();
+        strs(&c.groups)
+    };
+    assert_eq!(groups("tablet"), ["Kids"]);
+    assert!(groups("desk").is_empty(), "the default group's");
+    assert!(groups("printer").is_empty());
+}

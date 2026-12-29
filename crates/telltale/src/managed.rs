@@ -1105,12 +1105,15 @@ pub(crate) fn has_non_plain_route(cfg: &Config, domain: &str) -> bool {
 /// REQ: API-011, CLU-003 (ADR-243) — removes `domain` from plain routes in `cfg` and cleans up
 /// its generated `forward:<domain>` upstream group and upstreams if nothing else references them.
 fn remove_plain_forward(cfg: &mut Config, domain: &str) {
-    for r in &mut cfg.route {
-        if r.match_group.is_empty() && r.match_qtype.is_empty() {
-            r.match_suffix.retain(|s| !s.eq_ignore_ascii_case(domain));
+    // Only a route this leaves without a domain goes: one that matches by group or query type
+    // has none to begin with.
+    cfg.route.retain_mut(|r| {
+        if !r.match_group.is_empty() || !r.match_qtype.is_empty() || r.match_suffix.is_empty() {
+            return true;
         }
-    }
-    cfg.route.retain(|r| !r.match_suffix.is_empty());
+        r.match_suffix.retain(|s| !s.eq_ignore_ascii_case(domain));
+        !r.match_suffix.is_empty()
+    });
     let group = forward_group(domain);
     let group_used = cfg
         .route
@@ -1934,6 +1937,46 @@ mod tests {
             .map(|u| u.url.as_str())
             .collect();
         assert_eq!(urls, ["udp://10.0.0.53", "tls://10.0.0.54"]);
+    }
+
+    /// REQ: API-011, CLU-003 (ADR-243) — a promoted node's own forward (or the removal of one)
+    /// replaces the inherited plain route of its domain, and leaves the routes that match by
+    /// group or query type alone, with or without domains.
+    #[test]
+    fn api_011_a_forward_over_an_inherited_base_keeps_other_routes() {
+        let route = |suffix: &[&str], group: &[&str], qtype: &[&str]| {
+            let all = |v: &[&str]| v.iter().map(|s| safe(s).unwrap()).collect::<Vec<_>>();
+            Route {
+                match_suffix: all(suffix),
+                match_group: all(group),
+                match_qtype: all(qtype),
+                upstream_group: safe("default").unwrap(),
+                dnssec_nta: false,
+                node_only: false,
+            }
+        };
+        let mut file = base();
+        file.route = vec![
+            route(&["corp.example"], &[], &[]),
+            route(&["corp.example", "lab.example"], &[], &[]),
+            route(&[], &["kids"], &[]),
+            route(&[], &[], &["PTR"]),
+        ];
+        let forward = Forward {
+            servers: vec!["10.0.0.53".into()],
+            stub: false,
+        };
+        for (o, own) in [(Ovr::Set(forward), 1), (Ovr::Hidden, 0)] {
+            let e = Entries {
+                forwards: vec![("corp.example".into(), o)],
+                ..Entries::default()
+            };
+            let cfg = merge_unvalidated(&file, &e, true).config;
+            assert_eq!(cfg.route.len(), 3 + own, "{:?}", cfg.route);
+            assert_eq!(cfg.route[0].match_suffix.len(), 1, "lab.example is left");
+            assert_eq!(cfg.route[1].match_group[0].as_str(), "kids");
+            assert_eq!(cfg.route[2].match_qtype[0].as_str(), "PTR");
+        }
     }
 
     #[test]

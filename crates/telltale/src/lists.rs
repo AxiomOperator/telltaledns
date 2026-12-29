@@ -168,8 +168,9 @@ impl Lists {
     /// Starts the background fetcher and compiler if this node compiles lists and any are
     /// configured. Compiled snapshots are published to `pipeline`'s filter.
     pub(crate) fn start(cfg: &Config, pipeline: &Arc<Pipeline>) -> Option<Self> {
-        let any_service = cfg.group.iter().any(|g| !g.blocked_services.is_empty());
-        if cfg.node.role == Role::Resolver || (cfg.list.is_empty() && !any_service) {
+        // REQ: FLT-010, FLT-012 — with the lists of the services that groups and schedules block.
+        let expanded = telltale_config::services::expand(cfg);
+        if cfg.node.role == Role::Resolver || expanded.list.is_empty() {
             return None;
         }
         let fetcher = match build_fetcher(cfg) {
@@ -179,7 +180,7 @@ impl Lists {
                 return None;
             }
         };
-        let specs = ListSpec::from_config(&telltale_config::services::expand(cfg));
+        let specs = ListSpec::from_config(&expanded);
         info!(
             lists = specs.iter().filter(|s| s.enabled).count(),
             dir = %fetcher.store().dir().display(),
@@ -187,9 +188,7 @@ impl Lists {
         );
         let (specs_tx, specs_rx) = watch::channel(Arc::new(specs));
         let (changed_tx, changed) = watch::channel(0);
-        let (compile_tx, compile_rx) = watch::channel(Arc::new(compile_specs(
-            &telltale_config::services::expand(cfg),
-        )));
+        let (compile_tx, compile_rx) = watch::channel(Arc::new(compile_specs(&expanded)));
         let shared = Arc::new(ListsShared::new(Arc::clone(&fetcher), changed_tx.clone()));
         let settings = CompileSettings::from_config(cfg);
         let tasks = vec![
@@ -323,6 +322,19 @@ fn snapshot_versions(dir: &Path) -> Vec<(u64, PathBuf)> {
     out
 }
 
+/// REQ: FLT-004 — renames an unusable snapshot to `<version>.broken`, so it isn't the newest any
+/// more.
+fn set_aside(dir: &Path) -> bool {
+    let mut broken = dir.as_os_str().to_owned();
+    broken.push(".broken");
+    if let Err(e) = std::fs::rename(dir, &broken) {
+        warn!(dir = %dir.display(), "cannot set the unusable snapshot aside: {e}");
+        return false;
+    }
+    warn!(dir = %dir.display(), "unusable filter snapshot set aside as .broken");
+    true
+}
+
 fn read_manifest(dir: &Path) -> Option<Manifest> {
     serde_json::from_slice(&std::fs::read(dir.join(MANIFEST)).ok()?).ok()
 }
@@ -445,6 +457,8 @@ pub(crate) struct Publisher {
     /// REQ: FLT-003 (T10.3, ADR-145) — the matcher serving a compile's rules before its
     /// snapshot was finished, and the one it replaced (put back if the compile then fails).
     live: Arc<Mutex<Option<Live>>>,
+    /// REQ: FLT-004 — a snapshot was set aside as unusable: compile the lists again.
+    unusable: Arc<tokio::sync::Notify>,
 }
 
 /// See [`Publisher::live`].
@@ -460,6 +474,7 @@ impl Publisher {
             pipeline,
             generation: Arc::new(AtomicU64::new(0)),
             live: Arc::new(Mutex::new(None)),
+            unusable: Arc::default(),
         }
     }
 
@@ -544,18 +559,18 @@ impl Publisher {
     /// be used (a torn write after a crash, a regex set the engine refuses) is set aside as
     /// `<version>.broken` and the next older one is tried, so the resolver doesn't run
     /// unfiltered until the next list change. While a snapshot is serving, the current
-    /// filter simply stays, as before.
+    /// filter simply stays, as before. Either way the lists are compiled again: the unusable
+    /// snapshot was compiled from them, so nothing else would replace it.
     fn fall_back(&self, dir: &Path, generation: u64) {
-        if generation != 1 {
+        if self.generation.load(Ordering::SeqCst) != generation
+            || self.pipeline.filter.load().is_some()
+        {
             return;
         }
-        let mut broken = dir.as_os_str().to_owned();
-        broken.push(".broken");
-        if let Err(e) = std::fs::rename(dir, &broken) {
-            warn!(dir = %dir.display(), "cannot set the unusable snapshot aside: {e}");
+        if !set_aside(dir) {
             return;
         }
-        warn!(dir = %dir.display(), "unusable filter snapshot set aside as .broken");
+        self.unusable.notify_one();
         if let Some(parent) = dir.parent()
             && let Some((_, older)) = snapshot_versions(parent).last()
         {
@@ -659,6 +674,26 @@ impl Publisher {
     }
 }
 
+/// Serves the newest snapshot on disk right away (cold start, CLU-004), before any compile.
+/// REQ: FLT-004 — one whose manifest can't be read is passed over for the one before it.
+fn serve_newest(settings: &CompileSettings, publisher: &Publisher, shared: &ListsShared) {
+    for (_, dir) in snapshot_versions(&settings.snapshots).iter().rev() {
+        let Some(manifest) = read_manifest(dir) else {
+            set_aside(dir);
+            continue;
+        };
+        publisher.publish(dir.clone());
+        *shared
+            .compiled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Compiled {
+            manifest,
+            seconds: 0.0,
+        });
+        break;
+    }
+}
+
 /// Recompiles whenever stored list content or the list configuration changes, and publishes
 /// every new snapshot to the pipeline.
 async fn compile_loop(
@@ -669,19 +704,7 @@ async fn compile_loop(
     publisher: Publisher,
 ) {
     let store = shared.fetcher.store().clone();
-    // Serve the newest snapshot on disk right away (cold start, CLU-004), before any compile.
-    if let Some((_, dir)) = snapshot_versions(&settings.snapshots).last()
-        && let Some(manifest) = read_manifest(dir)
-    {
-        publisher.publish(dir.clone());
-        *shared
-            .compiled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Compiled {
-            manifest,
-            seconds: 0.0,
-        });
-    }
+    serve_newest(&settings, &publisher, &shared);
     loop {
         let current = Arc::clone(&specs.borrow_and_update());
         changed.borrow_and_update();
@@ -772,6 +795,7 @@ async fn compile_loop(
         tokio::select! {
             r = changed.changed() => if r.is_err() { return },
             r = specs.changed() => if r.is_err() { return },
+            () = publisher.unusable.notified() => {}
         }
         tokio::time::sleep(DEBOUNCE).await;
     }
@@ -1027,6 +1051,95 @@ mod tests {
         assert_eq!(version, Some(1), "the previous snapshot serves");
         assert!(snapshots.join("2.broken").is_dir());
         assert!(!snapshots.join("2").exists());
+    }
+
+    /// REQ: FLT-004 — a node starts with a newest snapshot whose manifest can't be read, or whose
+    /// tables are torn, and no older one: it is set aside, and the lists are compiled again at
+    /// once instead of at their next change.
+    #[tokio::test]
+    async fn flt_004_an_unusable_only_snapshot_is_compiled_again() {
+        for torn in [MANIFEST, "subtree-0.fst"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = telltale_config::Loader::new()
+                .toml_str(
+                    "t",
+                    format!(
+                        "[node]\ndata_dir = {:?}\n[[list]]\nname = \"ads\"\nrules = [\"||ads.example.com^\"]\n",
+                        tmp.path()
+                    ),
+                )
+                .load()
+                .unwrap()
+                .config;
+            let served = |p: &Pipeline| {
+                p.filter
+                    .load()
+                    .as_ref()
+                    .and_then(|f| f.matcher.snapshot().map(|s| s.manifest.version))
+            };
+            let start = || {
+                let p = Pipeline::new(
+                    crate::pipeline::Settings::default(),
+                    Arc::new(telltale_cache::Cache::new(
+                        telltale_cache::CachePolicy::default(),
+                    )),
+                    Arc::new(telltale_upstream::Router::default()),
+                    crate::pipeline::Policy::open(),
+                );
+                let l = Lists::start(&cfg, &p).unwrap();
+                (p, l)
+            };
+            let snapshots = tmp.path().join("snapshots");
+            let (_, lists) = start();
+            for _ in 0..200 {
+                if !snapshot_versions(&snapshots).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            lists.stop();
+            let (version, dir) = snapshot_versions(&snapshots).pop().expect("compiled once");
+            let bytes = std::fs::read(dir.join(torn)).unwrap();
+            std::fs::write(dir.join(torn), &bytes[..bytes.len() / 2]).unwrap();
+
+            let (pipeline, lists) = start();
+            for _ in 0..200 {
+                if served(&pipeline).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            lists.stop();
+            assert_eq!(served(&pipeline), Some(version), "{torn}: filtering again");
+        }
+    }
+
+    /// REQ: FLT-010, FLT-012 — a service blocked only by a schedule starts the compiler: without
+    /// it a node with no list and no group's blocked service had no rules for the schedule.
+    #[tokio::test]
+    async fn flt_010_a_schedules_services_are_compiled_without_any_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = |toml: &str| {
+            telltale_config::Loader::new()
+                .toml_str("t", format!("[node]\ndata_dir = {:?}\n{toml}", tmp.path()))
+                .load()
+                .unwrap()
+                .config
+        };
+        let pipeline = Pipeline::new(
+            crate::pipeline::Settings::default(),
+            Arc::new(telltale_cache::Cache::new(
+                telltale_cache::CachePolicy::default(),
+            )),
+            Arc::new(telltale_upstream::Router::default()),
+            crate::pipeline::Policy::open(),
+        );
+        assert!(Lists::start(&cfg(""), &pipeline).is_none(), "nothing to do");
+        let homework = cfg("[[group]]\nname = \"kids\"\nschedules = [\"homework\"]\n\
+             [[schedule]]\nname = \"homework\"\naction = \"block_services\"\n\
+             services = [\"tiktok\"]\nwindow = [{ days = [\"mon\"], start = \"16:00\", end = \"18:00\" }]\n");
+        let lists = Lists::start(&homework, &pipeline).expect("the schedule's service");
+        lists.stop();
     }
 
     /// REQ: FLT-003, FLT-004 (T10.3, ADR-145) — a recompile's rules serve from the merge (a

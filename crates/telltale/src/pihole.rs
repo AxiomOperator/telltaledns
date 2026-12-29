@@ -1146,8 +1146,25 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The groups of the narrowest network among the clients that one of `keys`' addresses is in.
+    fn network_groups(&self, keys: &[String]) -> Vec<String> {
+        let ips: Vec<IpAddr> = keys.iter().filter_map(|k| k.parse().ok()).collect();
+        self.clients
+            .iter()
+            .flat_map(|c| c.keys.iter().map(move |k| (c, k)))
+            .filter(|(_, k)| k.contains('/'))
+            .filter_map(|(c, k)| Some((c, telltale_config::Cidr::parse(k).ok()?)))
+            .filter(|(_, net)| ips.iter().any(|ip| net.contains(*ip)))
+            .max_by_key(|(_, net)| net.prefix)
+            .map(|(c, _)| c.groups.clone())
+            .unwrap_or_default()
+    }
+
     /// DHCP reservations name devices: their MAC and IP join a matching client, or become a
     /// new one named by the host name.
+    ///
+    /// REQ: API-007 — a new one keeps the groups its address had in Pi-hole through a network
+    /// client: the name alone would else take the device out of them.
     fn reservations(&mut self) -> usize {
         let mut n = 0;
         for h in &self.s.dhcp_hosts {
@@ -1173,6 +1190,7 @@ impl<'a> Builder<'a> {
                 .filter(|k| self.keys_seen.insert(k.clone()))
                 .collect();
             let Some(first) = fresh.first() else { continue };
+            let groups = self.network_groups(&fresh);
             let name = unique(
                 &one_line(host.as_deref().unwrap_or(first)),
                 &mut self.client_names,
@@ -1180,7 +1198,7 @@ impl<'a> Builder<'a> {
             self.clients.push(Client {
                 name,
                 keys: fresh,
-                groups: Vec::new(),
+                groups,
             });
         }
         if self.s.dhcp_active {
