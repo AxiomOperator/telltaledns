@@ -138,7 +138,8 @@ async function clean(page: Page, sent: string[]) {
 async function open(page: Page, hash: string, ready: string) {
   await page.goto(`/?lang=en-XA#${hash}`);
   await expect(page.locator('html')).toHaveAttribute('lang', 'en-XA');
-  await expect(page.locator(ready).first()).toBeVisible();
+  // Longer than a page's 5 s between two reads: where only the part after the # changes, what a mock answers now shows after the next.
+  await expect(page.locator(ready).first()).toBeVisible({ timeout: 15_000 });
 }
 
 // A cluster of three, and anomaly findings: what a one-node test server cannot show.
