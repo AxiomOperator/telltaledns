@@ -17,6 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use serde::{Deserialize, Serialize};
 use telltale_cluster::net::Cluster;
@@ -283,7 +284,7 @@ fn hide_failure(cfg: &Config, text: &str) -> String {
     known.extend(trimmed);
     // The longer first, so an address that holds another is replaced whole (the address as it is
     // configured goes before its form without the `/`).
-    known.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    known.shared_sort_by_key(|r| std::cmp::Reverse(r.len()));
     let mut out = text.to_owned();
     for repo in &known {
         let hidden = shown(repo);

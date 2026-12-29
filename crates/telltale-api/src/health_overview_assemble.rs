@@ -5,6 +5,7 @@
 //! Pure: everything comes in [`Inputs`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use telltale_config::SharedSort as _;
 
 use super::links;
 use super::parts::{LAT_BUCKETS, OverviewPart};
@@ -615,7 +616,7 @@ fn node_rows(i: &Inputs, parts: &[&LabelledPart], full: bool) -> (Vec<NodeRow>, 
             });
         }
         // This node, then the primary, then by name.
-        rows.sort_by(|a, b| {
+        rows.shared_sort_by(|a, b| {
             b.this_node
                 .cmp(&a.this_node)
                 .then_with(|| (b.role == "primary").cmp(&(a.role == "primary")))
@@ -757,7 +758,7 @@ fn upstream_rows(
     };
     let all: u64 = by.values().map(|a| a.total).sum();
     let (mut accs, folds): (Vec<UpAcc>, Vec<UpAcc>) = by.into_values().partition(|a| !a.folded);
-    accs.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+    accs.shared_sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
     let mut fold = folds.into_iter().reduce(|mut a, b| {
         a.absorb(b);
         a
@@ -829,7 +830,7 @@ fn checked_markers(parts: &[&LabelledPart]) -> Vec<Annotation> {
             })
         })
         .collect();
-    out.sort_by(|a, b| {
+    out.shared_sort_by(|a, b| {
         b.t_unix_ms
             .cmp(&a.t_unix_ms)
             .then_with(|| a.node.cmp(&b.node))

@@ -24,6 +24,7 @@ mod lease_file;
 mod lease_reader;
 
 pub(crate) use lease_file::plain_name;
+use telltale_config::SharedSort as _;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -473,7 +474,7 @@ pub(crate) fn unifi_known(v: &Value, not_before: u64) -> Seen {
             client.2.is_some().then_some((seen.unwrap_or(0), client))
         })
         .collect();
-    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    rows.shared_sort_by_key(|r| std::cmp::Reverse(r.0));
     rows.truncate(OFFLINE_MAX);
     rows.into_iter().map(|(_, c)| c).collect()
 }
@@ -1041,7 +1042,7 @@ pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result
         }
         known.push((ago.unwrap_or(u64::MAX), dev));
     }
-    known.sort_by_key(|k| k.0);
+    known.shared_sort_by_key(|k| k.0);
     known.truncate(OFFLINE_MAX);
     let mut polled = Polled {
         not_current,
@@ -1327,7 +1328,7 @@ fn rebuild(
             pushed: true,
         }))
         .collect();
-    order.sort_by(|a, b| (!a.stale, !a.pushed, a.name).cmp(&(!b.stale, !b.pushed, b.name)));
+    order.shared_sort_by(|a, b| (!a.stale, !a.pushed, a.name).cmp(&(!b.stale, !b.pushed, b.name)));
     let mut m = Leases::new();
     // Addresses whose winning (last) connected row is a stale part's, and a pushed set's.
     let mut from_stale: HashSet<Ipv4Addr> = HashSet::new();

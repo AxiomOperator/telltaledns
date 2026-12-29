@@ -12,6 +12,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use serde_json::{Value, json};
 use telltale_api::model::{VqlogCost, VqlogResult};
@@ -624,7 +625,7 @@ fn finish(
     let cols = q.columns();
     let key_cols = cols.len() - q.aggs.len();
     let idx = cols.iter().position(|c| *c == sort_col).unwrap_or(key_cols);
-    rows.sort_by(|a, b| {
+    rows.shared_sort_by(|a, b| {
         let o = if idx < key_cols {
             a.0[idx].cmp(&b.0[idx])
         } else {

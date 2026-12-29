@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use telltale_api::Backend;
 use telltale_api::model::Step;
@@ -246,7 +247,7 @@ impl Engine {
                 })
             })
             .collect();
-        v.sort_by(|a, b| (&a.rule, &a.subject).cmp(&(&b.rule, &b.subject)));
+        v.shared_sort_by(|a, b| (&a.rule, &a.subject).cmp(&(&b.rule, &b.subject)));
         v
     }
 }
@@ -415,7 +416,7 @@ fn record_delivery(sources: &crate::http::Sources, destination: &str, r: &Result
         error: r.as_ref().err().cloned(),
     });
     s.deliveries
-        .sort_by(|a, b| a.destination.cmp(&b.destination));
+        .shared_sort_by(|a, b| a.destination.cmp(&b.destination));
 }
 
 /// What `rule` sees now, read from `b` (blocking: run it on a blocking thread). `pending`:

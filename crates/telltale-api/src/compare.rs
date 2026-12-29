@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use telltale_config::SharedSort as _;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -338,7 +339,7 @@ pub fn percentile(hist: &[u64], q: f64) -> Option<u64> {
 }
 
 fn median(xs: &mut [f64]) -> f64 {
-    xs.sort_by(f64::total_cmp);
+    xs.shared_sort_by(f64::total_cmp);
     let n = xs.len();
     match n {
         0 => 0.0,
@@ -739,7 +740,7 @@ pub fn compare(
             }
         }
     }
-    findings.sort_by_key(|f| match f.level.as_str() {
+    findings.shared_sort_by_key(|f| match f.level.as_str() {
         "odd" => 0,
         "differs" => 1,
         _ => 2,

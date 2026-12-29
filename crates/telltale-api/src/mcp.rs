@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
+use telltale_config::SharedSort as _;
 
 use axum::Router;
 use axum::body::Body;
@@ -917,7 +918,7 @@ fn fold_entries(kinds: &[&str], raw: &Value) -> Value {
             Some((rank, json!({"kind": kind, "name": name, "source": source})))
         })
         .collect();
-    slim.sort_by_key(|(rank, _)| *rank);
+    slim.shared_sort_by_key(|(rank, _)| *rank);
     Value::Array(slim.into_iter().map(|(_, row)| row).collect())
 }
 

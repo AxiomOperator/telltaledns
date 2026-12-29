@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+use telltale_config::SharedSort as _;
 
 use serde::Deserialize;
 use telltale_config::DeviceClass;
@@ -101,7 +102,7 @@ fn normalize(s: SignatureIn, origin: &str) -> Result<Option<Signature>, String> 
         }
         domains.push((name, d.weight));
     }
-    domains.sort_by(|a, b| a.0.cmp(&b.0));
+    domains.shared_sort_by(|a, b| a.0.cmp(&b.0));
     // Fixed order, so the sum is the same everywhere.
     let total_weight = domains.iter().map(|d| d.1).sum();
     let lower = |v: Vec<String>| -> Vec<String> {
@@ -153,7 +154,7 @@ pub(crate) fn shipped() -> &'static [Signature] {
         parse(SHIPPED, "presets/devices.toml")
             .map(|v| {
                 let mut v: Vec<Signature> = v.into_iter().filter_map(|(_, s)| s).collect();
-                v.sort_by(|a, b| a.id.cmp(&b.id));
+                v.shared_sort_by(|a, b| a.id.cmp(&b.id));
                 v
             })
             .unwrap_or_default()

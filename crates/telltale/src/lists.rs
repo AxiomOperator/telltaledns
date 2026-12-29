@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use telltale_config::{Config, Role};
 use telltale_filter::compile::{CompileOptions, CompileReport, ListData, ListInput, compile_live};
@@ -345,7 +346,7 @@ fn snapshot_versions(dir: &Path) -> Vec<(u64, PathBuf)> {
             e.path().join(MANIFEST).is_file().then(|| (v, e.path()))
         })
         .collect();
-    out.sort_by_key(|(v, _)| *v);
+    out.shared_sort_by_key(|(v, _)| *v);
     out
 }
 

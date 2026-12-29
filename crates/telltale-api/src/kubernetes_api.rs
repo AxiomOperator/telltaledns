@@ -6,6 +6,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::routing::get;
 use serde::Deserialize;
+use telltale_config::SharedSort as _;
 use utoipa::IntoParams;
 
 use crate::Shared;
@@ -92,7 +93,7 @@ pub(crate) async fn workloads(
                 None => g == "none",
             })
     });
-    all.sort_by(|a, b| a.name.cmp(&b.name));
+    all.shared_sort_by(|a, b| a.name.cmp(&b.name));
     let total = all.len();
     let items: Vec<_> = all.into_iter().skip(start).take(limit).collect();
     let next = start + items.len();

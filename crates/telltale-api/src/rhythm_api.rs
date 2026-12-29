@@ -3,6 +3,7 @@
 //! (1 s … 2 h), this hour and recently. A time-sync loop is one bright bin; a browser is a smear.
 
 use std::collections::BTreeMap;
+use telltale_config::SharedSort as _;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -182,7 +183,7 @@ pub fn finish(mut rows: Vec<RhythmDomain>, bins: bool) -> Vec<RhythmDomain> {
             r.recent.clear();
         }
     }
-    rows.sort_by(|a, b| {
+    rows.shared_sort_by(|a, b| {
         b.dominant_share_pct
             .total_cmp(&a.dominant_share_pct)
             .then_with(|| a.domain.cmp(&b.domain))

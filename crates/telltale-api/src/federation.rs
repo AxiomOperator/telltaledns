@@ -8,6 +8,7 @@
 //! - Query-log pages are a k-way merge by time with a per-node position in the cursor.
 
 use std::collections::{BTreeMap, HashMap};
+use telltale_config::SharedSort as _;
 
 use crate::model::{
     ClientStatusCounts, LatencyRow, QueryPage, QueryRow, ScanStats, TimeBucket, TopItem,
@@ -137,7 +138,7 @@ pub fn merge_shadow(
     by.into_values()
         .map(|mut s| {
             s.top_names
-                .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+                .shared_sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
             s.top_names.truncate(20);
             s
         })
@@ -195,7 +196,7 @@ pub fn merge_overblocking(
     }
     let mut v: Vec<_> = by.into_values().collect();
     let score = |s: &crate::model::OverblockSuspect| s.allowed_after_block * 10 + s.retry_bursts;
-    v.sort_by(|a, b| {
+    v.shared_sort_by(|a, b| {
         score(b)
             .cmp(&score(a))
             .then_with(|| b.last_seen.cmp(&a.last_seen))
@@ -237,7 +238,7 @@ pub fn merge_top(parts: Vec<Vec<TopItem>>, limit: usize) -> Vec<TopItem> {
         }
     }
     let mut v: Vec<TopItem> = by_key.into_values().collect();
-    v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+    v.shared_sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
     v.truncate(limit);
     v
 }
@@ -396,7 +397,7 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds, to_us: u
         }
     }
     // Newest first; of rows at the same time a node's own come before a keeper's.
-    rows.sort_by_key(|r| (std::cmp::Reverse(r.1.ts_unix_micros), is_held(&r.0)));
+    rows.shared_sort_by_key(|r| (std::cmp::Reverse(r.1.ts_unix_micros), is_held(&r.0)));
     let dropped = drop_held_copies(&mut rows);
     rows.truncate(limit);
     // REQ: CLU-007 (ADR-303) — the time of the last row of the page: where a keeper's next page ends.

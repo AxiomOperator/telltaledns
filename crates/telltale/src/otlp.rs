@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -151,7 +152,7 @@ fn metrics_body(text: &str, resource: &Value, start_ns: u64, now_ns: u64) -> Val
                 let points: Vec<Value> = by
                     .into_iter()
                     .map(|(labels, (mut buckets, sum, count))| {
-                        buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        buckets.shared_sort_by(|a, b| a.0.total_cmp(&b.0));
                         // Cumulative → per bucket; the last (+Inf) closes the list.
                         let mut prev = 0.0;
                         let mut counts = Vec::new();

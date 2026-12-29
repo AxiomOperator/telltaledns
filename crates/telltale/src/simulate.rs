@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use serde::{Deserialize, Serialize};
 use telltale_api::model::{
@@ -350,7 +351,7 @@ impl Tally {
             devices: c.devices.len() as u64,
             top_names: {
                 let mut v: Vec<(&String, &NameTally)> = c.names.iter().collect();
-                v.sort_by(|a, b| b.1.queries.cmp(&a.1.queries).then_with(|| a.0.cmp(b.0)));
+                v.shared_sort_by(|a, b| b.1.queries.cmp(&a.1.queries).then_with(|| a.0.cmp(b.0)));
                 v.into_iter()
                     .take(TOP_NAMES)
                     .map(|(name, n)| SimulatedName {
@@ -367,13 +368,13 @@ impl Tally {
             .iter()
             .filter(|(_, d)| d.counts.iter().any(|c| *c > 0))
             .collect();
-        devices.sort_by(|a, b| {
+        devices.shared_sort_by(|a, b| {
             let sa: u64 = a.1.counts.iter().sum();
             let sb: u64 = b.1.counts.iter().sum();
             sb.cmp(&sa).then_with(|| a.0.cmp(b.0))
         });
         let mut groups: Vec<(&String, &[u64; 4])> = self.groups.iter().collect();
-        groups.sort_by(|a, b| {
+        groups.shared_sort_by(|a, b| {
             let sa: u64 = a.1.iter().sum();
             let sb: u64 = b.1.iter().sum();
             sb.cmp(&sa).then_with(|| a.0.cmp(b.0))

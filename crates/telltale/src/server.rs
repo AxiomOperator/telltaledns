@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use telltale_cache::{Cache, CachePolicy};
@@ -348,7 +349,7 @@ pub(crate) fn load_zones_in(
         return Err(errors);
     }
     // Most specific first; group views before the zone for everyone.
-    zones.sort_by_key(|z| (std::cmp::Reverse(z.apex.wire_len()), z.groups.is_empty()));
+    zones.shared_sort_by_key(|z| (std::cmp::Reverse(z.apex.wire_len()), z.groups.is_empty()));
     Ok(zones)
 }
 

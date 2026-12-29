@@ -13,6 +13,7 @@
 //! nothing here touches the query path.
 
 use std::collections::{BTreeMap, HashSet};
+use telltale_config::SharedSort as _;
 
 use telltale_api::health_overview::CodedParam;
 use telltale_api::model::{ClusterView, Health, HealthReason, ListInfo, TimeBucket, UpstreamInfo};
@@ -735,7 +736,7 @@ pub(crate) fn summarize(
     checked_at: String,
 ) -> Health {
     let rank = |r: &HealthReason| u8::from(r.level == SEVERE);
-    reasons.sort_by(|a, b| {
+    reasons.shared_sort_by(|a, b| {
         rank(b)
             .cmp(&rank(a))
             .then_with(|| a.node.cmp(&b.node))
@@ -786,7 +787,7 @@ pub(crate) fn exclude_maintenance(
     }
     reasons.retain(|r| r.node.as_ref().is_none_or(|n| !names.contains(n)));
     missing.retain(|n| !names.contains(n));
-    out.sort_by(|a, b| a.node.cmp(&b.node));
+    out.shared_sort_by(|a, b| a.node.cmp(&b.node));
     out
 }
 

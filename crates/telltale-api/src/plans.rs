@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use telltale_config::SharedSort as _;
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -158,7 +159,7 @@ impl Plans {
             .filter(|p| owner.is_none_or(|o| p.owner == o))
             .cloned()
             .collect();
-        v.sort_by_key(|p| std::cmp::Reverse(p.created_unix_seconds));
+        v.shared_sort_by_key(|p| std::cmp::Reverse(p.created_unix_seconds));
         v
     }
 

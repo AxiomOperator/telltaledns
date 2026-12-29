@@ -23,6 +23,7 @@ pub mod schedule;
 pub mod schema;
 pub mod services;
 pub mod shared;
+mod shared_sort;
 pub mod sink_fields;
 mod types;
 pub mod url_secrets;
@@ -38,6 +39,7 @@ pub use depth::{
 };
 pub use env::{ENV_PREFIX, SITE_VAR, SiteEnv};
 pub use schema::*;
+pub use shared_sort::SharedSort;
 pub use types::{
     ByteSize, Cidr, ListenAddr, PemString, Rfc3339Error, SafeString, normalize_pem_text,
     parse_octal_mode, parse_rfc3339, parse_rfc3339_parts,

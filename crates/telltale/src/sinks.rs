@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use telltale_config::SharedSort as _;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -318,7 +319,7 @@ fn sink_hosts(c: &SinkConfig) -> Vec<String> {
     if let Some(n) = c.tls_server_name.as_deref().filter(|n| !n.is_empty()) {
         out.push(n.trim_end_matches('.').to_owned());
     }
-    out.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    out.shared_sort_by_key(|h| std::cmp::Reverse(h.len()));
     out.dedup();
     out
 }

@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
+use telltale_config::SharedSort as _;
 
 use serde::{Deserialize, Serialize};
 use telltale_cluster::sync::{BlobRef, FilterRef, PinInfo};
@@ -137,7 +138,7 @@ impl Versions {
         self.entries
             .retain(|x| (x.epoch, x.seq) != (e.epoch, e.seq));
         self.entries.push(e);
-        self.entries.sort_by_key(|x| (x.epoch, x.seq));
+        self.entries.shared_sort_by_key(|x| (x.epoch, x.seq));
         let extra = self.entries.len().saturating_sub(keep.max(1));
         self.entries.drain(..extra);
     }

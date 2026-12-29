@@ -12,6 +12,7 @@
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use serde::{Deserialize, Serialize};
 use telltale_api::federation::{self, Bounds, NodePage};
@@ -821,7 +822,7 @@ fn merge_findings(parts: Vec<(String, Vec<AnomalyFinding>)>) -> Vec<AnomalyFindi
     for f in &mut out {
         f.nodes.sort();
     }
-    out.sort_by(|a, b| {
+    out.shared_sort_by(|a, b| {
         b.window_start
             .cmp(&a.window_start)
             .then_with(|| a.id.cmp(&b.id))
@@ -3305,7 +3306,7 @@ impl Backend for Federated {
         for part in self.everyone::<telltale_api::model::SystemSinksView>(|| Read::SystemSinks) {
             items.extend(part.items);
         }
-        items.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.node.cmp(&b.node)));
+        items.shared_sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.node.cmp(&b.node)));
         telltale_api::model::SystemSinksView {
             items,
             missing_nodes: self.missing_nodes(),
@@ -3378,7 +3379,7 @@ impl Backend for Federated {
             .flatten()
             .collect();
         all.extend(self.local.new_devices(since_s));
-        all.sort_by_key(|d| d.first_seen_unix_seconds);
+        all.shared_sort_by_key(|d| d.first_seen_unix_seconds);
         let mut seen = std::collections::HashSet::new();
         all.retain(|d| seen.insert(d.client.clone()));
         all

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use telltale_config::SharedSort as _;
 
 use telltale_config::{Config, ListenProto, WatchdogAction};
 use telltale_telemetry::prom::PromWriter;
@@ -680,7 +681,7 @@ pub(crate) fn thread_rows() -> Vec<ThreadRow> {
             })
         })
         .collect();
-    rows.sort_by_key(|r| r.tid);
+    rows.shared_sort_by_key(|r| r.tid);
     rows
 }
 

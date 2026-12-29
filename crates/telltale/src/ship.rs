@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use serde::{Deserialize, Serialize};
 use telltale_cluster::net::Cluster;
@@ -778,7 +779,7 @@ pub(crate) fn writer_state(qlog: Option<&telltale_store::qlog::Stats>) -> Writer
 /// half-written and deleted.
 fn closed(qlog: &Path, writer: &dyn Fn() -> Writer) -> Vec<(SegmentId, PathBuf)> {
     let mut segs = list_segments(qlog).unwrap_or_default();
-    segs.sort_by_key(|(id, _)| *id);
+    segs.shared_sort_by_key(|(id, _)| *id);
     match writer() {
         Writer::Unknown => {
             segs.pop();

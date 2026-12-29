@@ -18,6 +18,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
+use telltale_config::SharedSort as _;
 
 use super::pushed::{self, MAX_ENTRIES, Row};
 
@@ -211,7 +212,7 @@ pub(crate) fn parse(bytes: &[u8], now_unix: u64, now: Instant) -> Result<Parsed,
     if ipv4 > 0 && out.counts.expired == ipv4 {
         return Err(Unreadable::AllEnded);
     }
-    out.rows.sort_by(|a, b| a.device.cmp(&b.device));
+    out.rows.shared_sort_by(|a, b| a.device.cmp(&b.device));
     Ok(out)
 }
 

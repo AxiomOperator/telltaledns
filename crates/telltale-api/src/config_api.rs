@@ -6,6 +6,7 @@
 //! replayed for 24 hours), and is recorded in the audit log.
 
 use std::sync::Arc;
+use telltale_config::SharedSort as _;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
@@ -1341,7 +1342,7 @@ fn is_summary(w: &str) -> bool {
     // What is left once every fixed phrase is taken out (the longest first) is the separators.
     let mut kinds: Vec<&str> = REASON_KINDS.iter().map(|(_, kind)| *kind).collect();
     kinds.push(UNUSABLE);
-    kinds.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    kinds.shared_sort_by_key(|k| std::cmp::Reverse(k.len()));
     let rest = kinds
         .into_iter()
         .fold(reasons.to_owned(), |s, kind| s.replace(kind, ""));

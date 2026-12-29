@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use telltale_api::annotations_api::KINDS;
 use telltale_api::model::{Annotation, AnnotationFilter};
@@ -279,7 +280,7 @@ impl Annotations {
         .filter(|a| a.t_unix_ms >= f.from_ms && a.t_unix_ms < f.to_ms)
         .filter(|a| f.kinds.is_empty() || f.kinds.contains(&a.kind))
         .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.t_unix_ms));
+        out.shared_sort_by_key(|a| std::cmp::Reverse(a.t_unix_ms));
         out.truncate(f.limit);
         out
     }

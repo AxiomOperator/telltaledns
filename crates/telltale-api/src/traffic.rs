@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use telltale_config::SharedSort as _;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -455,7 +456,7 @@ fn ranked<'a>(
         })
         .collect();
     let added = |c: &Compared| c.count - c.usual.unwrap_or(0);
-    rows.sort_by(|a, b| {
+    rows.shared_sort_by(|a, b| {
         added(&b.1)
             .cmp(&added(&a.1))
             .then_with(|| b.1.count.cmp(&a.1.count))
@@ -552,7 +553,7 @@ pub fn report(
         })
         .filter(|s| s.count > 0 || s.usual.unwrap_or(0) > 0)
         .collect();
-    statuses.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.status.cmp(&b.status)));
+    statuses.shared_sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.status.cmp(&b.status)));
     let logged_percent = counted
         .get(chosen)
         .copied()
@@ -832,7 +833,7 @@ pub fn breakdown(
         })
         .filter(|(total, _)| *total > 0)
         .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
+    ranked.shared_sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
     ranked.truncate(top);
     let series: Vec<BreakdownSeries> = ranked
         .iter()

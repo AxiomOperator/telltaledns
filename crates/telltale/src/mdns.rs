@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use arc_swap::ArcSwap;
 use telltale_proto::{NameBuf, Section, read_name, records, rtype};
@@ -102,7 +103,7 @@ pub(crate) async fn run(
                 if names.len() > MAX_NAMES {
                     // Drop the oldest tenth.
                     let mut by_age: Vec<(Ipv4Addr, u64)> = names.iter().map(|(ip, (_, t))| (*ip, *t)).collect();
-                    by_age.sort_by_key(|(_, t)| *t);
+                    by_age.shared_sort_by_key(|(_, t)| *t);
                     for (ip, _) in by_age.into_iter().take(MAX_NAMES / 10) {
                         names.remove(&ip);
                     }

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use telltale_config::SharedSort as _;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -240,7 +241,7 @@ pub(crate) async fn latency_exemplars(
         ))
     })
     .await?;
-    items.sort_by_key(|a| std::cmp::Reverse(a.ts_unix_micros));
+    items.shared_sort_by_key(|a| std::cmp::Reverse(a.ts_unix_micros));
     items.truncate(MAX_EXEMPLARS);
     Ok(Json(LatencyExemplars {
         items,

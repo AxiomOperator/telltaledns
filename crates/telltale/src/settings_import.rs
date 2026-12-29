@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use serde_json::{Value, json};
 use telltale_api::model::{
@@ -899,7 +900,7 @@ fn stored_shape(kind: Kind, name: &str, e: &Entries) -> Option<Stored> {
                     }))
                 })
                 .collect();
-            shape.sort_by_key(ToString::to_string);
+            shape.shared_sort_by_key(ToString::to_string);
             Some(json!({ "records": shape }))
         }),
         Kind::Forward => entry(find(&e.forwards, name), |f| {

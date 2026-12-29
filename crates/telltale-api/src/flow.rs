@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use telltale_config::SharedSort as _;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -118,7 +119,7 @@ pub fn diagram(joints: &BTreeMap<String, u64>) -> (Vec<FlowNode>, Vec<FlowLink>)
             })
         })
         .collect();
-    links.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.source.cmp(&b.source)));
+    links.shared_sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.source.cmp(&b.source)));
     let mut ins: BTreeMap<&str, u64> = BTreeMap::new();
     let mut outs: BTreeMap<&str, u64> = BTreeMap::new();
     for l in &links {
@@ -148,7 +149,7 @@ pub fn diagram(joints: &BTreeMap<String, u64>) -> (Vec<FlowNode>, Vec<FlowLink>)
             })
         })
         .collect();
-    nodes.sort_by(|a, b| {
+    nodes.shared_sort_by(|a, b| {
         let at = |s: &str| STAGES.iter().position(|x| *x == s).unwrap_or(STAGES.len());
         at(&a.stage)
             .cmp(&at(&b.stage))

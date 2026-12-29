@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use bytes::Bytes;
 use telltale_cluster::net::{BlobSource, Cluster};
@@ -1385,7 +1386,7 @@ pub(crate) fn conflicts(cfg: &Config) -> Vec<Conflict> {
         })
         .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
         .collect();
-    v.sort_by_key(|c: &Conflict| std::cmp::Reverse((c.epoch, c.seq)));
+    v.shared_sort_by_key(|c: &Conflict| std::cmp::Reverse((c.epoch, c.seq)));
     v
 }
 

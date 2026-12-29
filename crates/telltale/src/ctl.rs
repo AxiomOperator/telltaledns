@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
+use telltale_config::SharedSort as _;
 
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -1385,7 +1386,7 @@ fn upgrade_plan(view: &Value, to: &str, only: &[String]) -> UpgradePlan {
             ));
         }
     }
-    steps.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
+    steps.shared_sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
     plan.steps = steps
         .into_iter()
         .map(|(primary, _, _, step)| UpgradeStep { primary, ..step })

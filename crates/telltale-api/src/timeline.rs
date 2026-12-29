@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -209,7 +210,7 @@ pub fn fold(
         }
     }
     let mut all: Vec<TimelineLane> = by.into_values().collect();
-    all.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.domain.cmp(&b.domain)));
+    all.shared_sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.domain.cmp(&b.domain)));
     let mut out: Vec<TimelineLane> = Vec::new();
     let mut other: Option<TimelineLane> = None;
     for (i, l) in all.into_iter().enumerate() {
@@ -555,7 +556,7 @@ pub(crate) async fn client_timeline(
                 events.push(e);
             }
             events.extend(bursts(&lanes, &starts, bin, &crate::mcp::enc(&log_client)));
-            events.sort_by(|a, b| {
+            events.shared_sort_by(|a, b| {
                 a.time_unix_seconds
                     .cmp(&b.time_unix_seconds)
                     .then_with(|| a.kind.cmp(&b.kind))
@@ -577,7 +578,7 @@ pub(crate) async fn client_timeline(
                 kinds: Vec::new(),
                 limit: 200,
             });
-            markers.sort_by_key(|m| m.t_unix_ms);
+            markers.shared_sort_by_key(|m| m.t_unix_ms);
             let kept = bk.qlog_retention_days();
             let coverage = (kept > 0)
                 .then(|| now.saturating_sub(u64::from(kept) * 86_400))

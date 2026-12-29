@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use telltale_api::model::ClientInput;
 use telltale_api::problem::{Code, Problem};
@@ -649,7 +650,7 @@ pub(super) fn plan(
             .unwrap_or(u8::MAX)
     };
     let mut order = new.clone();
-    order.sort_by_key(|&i| widest(i));
+    order.shared_sort_by_key(|&i| widest(i));
     let grouped: Vec<(usize, &str)> = new
         .iter()
         .filter_map(|&i| read.devices.get(i).map(|d| (i, d)))

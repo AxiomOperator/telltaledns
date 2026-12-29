@@ -6,6 +6,7 @@
 //! `DELETE` answer 405; a wrong note gets a correcting note.
 
 use std::sync::Arc;
+use telltale_config::SharedSort as _;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
@@ -84,7 +85,7 @@ pub fn source_of(actor: &str) -> &'static str {
 /// Merges per-node pages: newest first (ties by node), at most `limit`.
 pub fn merge(pages: Vec<Vec<Annotation>>, limit: usize) -> Vec<Annotation> {
     let mut all: Vec<Annotation> = pages.into_iter().flatten().collect();
-    all.sort_by(|a, b| {
+    all.shared_sort_by(|a, b| {
         b.t_unix_ms
             .cmp(&a.t_unix_ms)
             .then_with(|| a.node.cmp(&b.node))

@@ -43,6 +43,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use telltale_config::SharedSort as _;
 
 use serde::{Deserialize, Serialize};
 use telltale_api::ManagedKind;
@@ -525,7 +526,7 @@ fn own<'a, T>(
         .enumerate()
         .map(|(i, (name, _))| (name.as_str(), i))
         .collect();
-    order.sort_by(|a, b| a.0.cmp(b.0));
+    order.shared_sort_by(|a, b| a.0.cmp(b.0));
     let mut kept = Vec::new();
     for (name, i) in order {
         let Some((_, row)) = rows.get(i) else {
@@ -705,7 +706,7 @@ impl Classes {
             };
             by.push((r.kind.clone(), r.name.clone(), class));
         }
-        by.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        by.shared_sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         by.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         Self(by)
     }
@@ -950,8 +951,8 @@ fn build_plain(input: &Input<'_>, base: &Config, classes: Option<&Classes>) -> S
         }
     }
     let rank = |kind: &str, name: &str| (Kind::from_name(kind), name.to_owned());
-    left.sort_by_key(|l| rank(&l.kind, &l.name));
-    removed.sort_by_key(|r| rank(&r.kind, &r.name));
+    left.shared_sort_by_key(|l| rank(&l.kind, &l.name));
+    removed.shared_sort_by_key(|r| rank(&r.kind, &r.name));
     file.telltale_settings.left_out = left;
     file.telltale_settings.values_removed = removed;
     file.telltale_settings.overrides = choice.over;

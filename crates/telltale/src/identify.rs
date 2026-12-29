@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -139,7 +140,7 @@ pub(crate) fn top_registrable(names: impl IntoIterator<Item = (String, u64)>) ->
         }
     }
     let mut v: Vec<(String, u64)> = counts.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.shared_sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     v.into_iter().take(MAX_DOMAINS).map(|(n, _)| n).collect()
 }
 
@@ -550,7 +551,7 @@ impl Identifier {
         if seen.len() > max {
             let mut by_age: Vec<(u64, String)> =
                 seen.iter().map(|(k, s)| (s.last_s, k.clone())).collect();
-            by_age.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            by_age.shared_sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for (_, k) in by_age.into_iter().skip(max) {
                 seen.remove(&k);
             }

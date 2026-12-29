@@ -19,6 +19,7 @@
 //! a check's answer) can be freed of it ([`Restored`]).
 
 use std::collections::{HashMap, HashSet};
+use telltale_config::SharedSort as _;
 
 use serde_json::{Map, Value};
 use telltale_config::alert_fields::{Placement, count_placed, names_placed};
@@ -757,7 +758,7 @@ impl Restored {
             .map(|(from, to)| (from.as_str(), to.as_str()))
             .chain(self.values.iter().map(|v| (v.as_str(), HIDDEN)))
             .collect();
-        order.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+        order.shared_sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
         let mut out = text.to_owned();
         for (from, to) in order {
             if out.contains(from) {

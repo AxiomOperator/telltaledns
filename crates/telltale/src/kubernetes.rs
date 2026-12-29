@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -709,7 +710,7 @@ pub(crate) fn to_wire(t: &WorkloadTable, built_s: u64, source: &str) -> Wire {
                 .collect(),
         })
         .collect();
-    history.sort_by_key(|h| h.ip);
+    history.shared_sort_by_key(|h| h.ip);
     Wire {
         built_s,
         source: source.to_owned(),
@@ -865,7 +866,7 @@ fn body_of(src: &crate::http::Sources, mut w: Wire) -> Result<Vec<u8>, String> {
         );
         let mut less: Wire = serde_json::from_slice(&full).map_err(|e| e.to_string())?;
         less.history
-            .sort_by_key(|h| h.intervals.last().map_or(0, |l| l.to_s.unwrap_or(u64::MAX)));
+            .shared_sort_by_key(|h| h.intervals.last().map_or(0, |l| l.to_s.unwrap_or(u64::MAX)));
         while body.len() > MAX_BODY && !less.history.is_empty() {
             less.history.drain(..less.history.len().div_ceil(2));
             body = pack(&serde_json::to_vec(&less).map_err(|e| e.to_string())?)?;
@@ -1407,7 +1408,7 @@ fn counts_of(hub: &telltale_telemetry::Hub) -> Vec<SavedCounts> {
         .filter(|c| !c.hours.is_empty())
         .collect();
     drop(agg);
-    v.sort_by_key(|c| c.key);
+    v.shared_sort_by_key(|c| c.key);
     v
 }
 

@@ -5,6 +5,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use telltale_config::SharedSort as _;
 
 use serde::Serialize;
 use telltale_api::model::{
@@ -889,7 +890,7 @@ impl ApiBackend {
                     })
                 })
                 .collect();
-            v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+            v.shared_sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
             v.truncate(q.limit);
             v
         };
@@ -1685,7 +1686,7 @@ impl ApiBackend {
             folded.items.extend(page.items);
             folded
                 .items
-                .sort_by_key(|r| std::cmp::Reverse(r.ts_unix_micros));
+                .shared_sort_by_key(|r| std::cmp::Reverse(r.ts_unix_micros));
             folded.items.truncate(limit);
             folded.scanned.segments += page.scanned.segments;
             folded.scanned.blocks_read += page.scanned.blocks_read;
@@ -2887,7 +2888,7 @@ impl Backend for ApiBackend {
         }
         drop(agg);
         let mut v: Vec<(String, (u64, u64))> = by.into_iter().collect();
-        v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+        v.shared_sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
         v.truncate(limit);
         let ids = self.id_names();
         v.into_iter()
@@ -3447,7 +3448,7 @@ impl Backend for ApiBackend {
                     }
                     _ => Vec::new(),
                 };
-                overlap.sort_by(|a, b| b.names.cmp(&a.names).then(a.list.cmp(&b.list)));
+                overlap.shared_sort_by(|a, b| b.names.cmp(&a.names).then(a.list.cmp(&b.list)));
                 let source = l
                     .url
                     .as_ref()
@@ -4454,7 +4455,7 @@ impl Backend for ApiBackend {
                 source: "mdns".to_owned(),
             });
         }
-        v.sort_by_key(|l| l.ip.parse::<std::net::Ipv4Addr>().map_or(0, u32::from));
+        v.shared_sort_by_key(|l| l.ip.parse::<std::net::Ipv4Addr>().map_or(0, u32::from));
         v
     }
 
@@ -5020,7 +5021,7 @@ impl Backend for ApiBackend {
                 }
             })
             .collect();
-        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v.shared_sort_by(|a, b| a.name.cmp(&b.name));
         v
     }
 
@@ -5553,7 +5554,7 @@ impl Backend for ApiBackend {
                 seconds_left: until.saturating_sub(now),
             })
             .collect();
-        pauses.sort_by(|a, b| a.group.cmp(&b.group));
+        pauses.shared_sort_by(|a, b| a.group.cmp(&b.group));
         vec![telltale_api::model::BlockingNode {
             node: None,
             pauses,
@@ -5743,7 +5744,7 @@ impl Backend for ApiBackend {
                 }
             })
             .collect();
-        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.shared_sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
 
@@ -6605,7 +6606,7 @@ fn with_device_change(
     if let Some(c) = after {
         kept.push((c.name.to_string(), Ovr::Set(c.clone())));
     }
-    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    kept.shared_sort_by(|a, b| a.0.cmp(&b.0));
     kept
 }
 

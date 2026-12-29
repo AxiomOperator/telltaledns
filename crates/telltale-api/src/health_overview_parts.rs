@@ -9,6 +9,7 @@
 //! Every list has a cap, applied again to a part that arrives ([`OverviewPart::bounded`]).
 
 use std::collections::BTreeMap;
+use telltale_config::SharedSort as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -453,7 +454,7 @@ impl OverviewPart {
         self.node_id = name(&self.node_id);
         self.version = name(&self.version);
         self.upstreams
-            .sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+            .shared_sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
         self.upstreams.truncate(PART_UPSTREAMS);
         for (k, u) in self.upstreams.iter_mut().enumerate() {
             u.name = name(&u.name);
@@ -476,7 +477,8 @@ impl OverviewPart {
                 .drain(..self.slo_minutes.len() - SLO_MINUTES);
         }
         // The most serious first, so a cut never changes the level.
-        self.reasons.sort_by_key(|r| u8::from(r.level != "severe"));
+        self.reasons
+            .shared_sort_by_key(|r| u8::from(r.level != "severe"));
         self.reasons.truncate(PART_REASONS);
         for r in &mut self.reasons {
             r.level = name(&r.level);
@@ -726,7 +728,7 @@ pub fn part_series(buckets: &[TimeBucket], plan: &Plan) -> (PartSeries, Vec<Part
 /// summed into one row named `other` and marked `folded` (so an upstream really named `other`
 /// stays itself), benched when any of them is.
 pub fn cap_upstreams(mut ups: Vec<PartUpstream>, cap: usize) -> Vec<PartUpstream> {
-    ups.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+    ups.shared_sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
     if ups.len() <= cap {
         return ups;
     }

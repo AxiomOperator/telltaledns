@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use arc_swap::{ArcSwap, Guard};
 use serde::{Deserialize, Serialize};
@@ -256,7 +257,7 @@ fn stored(src: &Sources) -> Vec<Stored> {
         .filter_map(|p| std::fs::read(p).ok())
         .filter_map(|b| serde_json::from_slice::<Stored>(&b).ok())
         .collect();
-    v.sort_by_key(|s| std::cmp::Reverse(s.since_ms));
+    v.shared_sort_by_key(|s| std::cmp::Reverse(s.since_ms));
     v
 }
 
@@ -1354,7 +1355,7 @@ pub(crate) async fn ask_all(
         }
     }
     missing.extend(relayed.missing);
-    ok.sort_by(|a, b| a.0.cmp(&b.0));
+    ok.shared_sort_by(|a, b| a.0.cmp(&b.0));
     missing.sort();
     missing.dedup();
     (ok, missing)
@@ -1459,7 +1460,7 @@ pub(crate) fn page(
     offset: usize,
     missing: Vec<String>,
 ) -> telltale_api::model::DrillPage {
-    items.sort_by(|a, b| b.since.cmp(&a.since).then(a.id.cmp(&b.id)));
+    items.shared_sort_by(|a, b| b.since.cmp(&a.since).then(a.id.cmp(&b.id)));
     items.dedup_by(|a, b| a.id == b.id);
     let next = (items.len() > offset + limit).then(|| (offset + limit).to_string());
     telltale_api::model::DrillPage {
@@ -1492,7 +1493,7 @@ pub(crate) fn affinity_page(
     let mut items: Vec<AffinityRow> = by
         .into_iter()
         .map(|(k, mut nodes)| {
-            nodes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            nodes.shared_sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             let total: u64 = nodes.iter().map(|(_, q)| q).sum();
             let (top, top_q) = nodes.first().cloned().unwrap_or_default();
             #[allow(clippy::cast_precision_loss)] // shares of query counts
@@ -1522,7 +1523,7 @@ pub(crate) fn affinity_page(
             }
         })
         .collect();
-    items.sort_by(|a, b| b.queries.cmp(&a.queries).then(a.client.cmp(&b.client)));
+    items.shared_sort_by(|a, b| b.queries.cmp(&a.queries).then(a.client.cmp(&b.client)));
     telltale_api::model::AffinityPage {
         window_days: days,
         items,
@@ -2162,7 +2163,7 @@ pub(crate) fn compute(i: &Input<'_>) -> Computed {
         "quiet" => 2,
         _ => 3,
     };
-    out.devices.sort_by(|a, b| {
+    out.devices.shared_sort_by(|a, b| {
         rank(&a.verdict)
             .cmp(&rank(&b.verdict))
             .then(b.dropped.cmp(&a.dropped))

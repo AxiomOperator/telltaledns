@@ -12,6 +12,7 @@
 //! never a runtime worker's (ADR-174).
 
 use std::collections::BTreeSet;
+use telltale_config::SharedSort as _;
 
 use telltale_api::Backend;
 use telltale_api::health_overview::parts::{OverviewPart, PartQuery, slo_buckets};
@@ -159,7 +160,7 @@ impl Federated {
                 });
             }
         }
-        missing.sort_by(|a, b| a.node.cmp(&b.node));
+        missing.shared_sort_by(|a, b| a.node.cmp(&b.node));
 
         // REQ: OBS-015 — the level from the parts, as `health` builds it from its own reads.
         let mut reasons = Vec::new();

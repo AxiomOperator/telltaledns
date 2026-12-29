@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use telltale_config::SharedSort as _;
 
 use super::{Device, STALE_AFTER_S};
 
@@ -278,7 +279,7 @@ impl PushedLeases {
                 identify: s.identify,
             })
             .collect();
-        v.sort_by(|a, b| a.source.cmp(&b.source));
+        v.shared_sort_by(|a, b| a.source.cmp(&b.source));
         v
     }
 

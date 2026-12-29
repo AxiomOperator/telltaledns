@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
+use telltale_config::SharedSort as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -183,7 +184,7 @@ fn pack_routers(
             name_delta,
         });
     }
-    candidates.sort_by_key(|c| router_rank(c, true));
+    candidates.shared_sort_by_key(|c| router_rank(c, true));
 
     let mut kept: Vec<RouterCandidate> = Vec::with_capacity(candidates.len());
     let mut routers_dropped = 0usize;
@@ -197,7 +198,7 @@ fn pack_routers(
         }
     }
 
-    kept.sort_by_key(|c| router_rank(c, false));
+    kept.shared_sort_by_key(|c| router_rank(c, false));
     let mut names_dropped = 0usize;
     for c in &mut kept {
         if let Some(h) = c.hostname.take() {
@@ -250,7 +251,7 @@ pub(crate) fn encode_own(
         let len = entry_json_len(ip, &lease)?;
         mdns_entries.push((ip, lease, len));
     }
-    mdns_entries.sort_by_key(|(ip, _, _)| *ip);
+    mdns_entries.shared_sort_by_key(|(ip, _, _)| *ip);
     let mdns_full: usize = mdns_entries
         .iter()
         .enumerate()
@@ -648,7 +649,7 @@ pub(crate) fn next_wait(full_member_answered: bool, since_start_s: u64) -> std::
 /// The peers' answers as one table: the primary's first, then by node ID; the first node to
 /// know an address names it.
 fn merge(mut answers: Vec<(String, Names)>, primary: Option<&str>) -> Names {
-    answers.sort_by(|a, b| {
+    answers.shared_sort_by(|a, b| {
         (Some(a.0.as_str()) != primary)
             .cmp(&(Some(b.0.as_str()) != primary))
             .then_with(|| a.0.cmp(&b.0))

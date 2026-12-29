@@ -7582,3 +7582,20 @@ REQ: DNS-023.
 **Consequences:** changes to other lists (not quick rules) wait up to a day in this rare state. The log says which list and why.
 
 REQ: FLT-004.
+
+## ADR-340 — One sort routine for the code off the query path, to keep the image under its cap (Proposed)
+
+**Context:** NFR-001, OPS-001, ADR-269, ADR-322. The fixes of the December 2026 review took the amd64 image from 16.73 to 16.83 MiB, over the 16.75 MiB cap of ADR-322. The symbols of the release binary show where room is: the standard library's stable sort is compiled again for every element type and every closure, 217 times, about 1.3 MB of code in all. Most of these sort the rows of a page, a report or a settings file.
+
+**Decision:** `telltale_config::SharedSort` (`shared_sort_by`, `shared_sort_by_key`) sorts positions with one function that is compiled once, and then moves the elements. The order is that of `sort_by` and `sort_by_key`, equal elements included. `telltale-api` and the parts of the `telltale` crate that don't run per query use it. The query path, the filter, the cache, the upstreams and the stores keep the standard sort.
+
+**Measured** (2026-12-29, amd64, the Dockerfile's recipe, `deploy/image/size.py` on a local export; each version with a build cache of its own): `68df4a80` 16.73 MiB, `c9ef1c13` 16.83, this change on top of it 16.60: 0.23 MiB less, 0.15 under the cap. The binary went from 39,366,792 to 38,720,776 bytes.
+
+**Alternatives:**
+- **Raise the cap:** the owner's decision (ADR-247), and not needed for this.
+- **A crate of their own for the importers or `telltale ctl`, built for size** (option E of ADR-269): still open as the next step. It is a larger change, and the tests of `ctl` start the whole server.
+- **gzip level 9:** -0.033 MiB, refused in ADR-269.
+
+**Consequences:** such a sort takes a list of positions more (8 bytes an element) and a call through a pointer for each comparison. That is not measured; the lists are those of a page. New code off the query path should use it where it sorts by a closure.
+
+REQ: NFR-001, OPS-001.

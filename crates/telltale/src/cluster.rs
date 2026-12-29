@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use telltale_api::model::{ClusterInfo, ClusterPeer};
 use telltale_api::time::format_us;
@@ -479,7 +480,7 @@ pub(crate) fn view(
             .map(|w| crate::maintenance::api_window(w, now, None)),
     }];
     let mut peers = c.members();
-    peers.sort_by(|a, b| (&a.site, &a.node_id).cmp(&(&b.site, &b.node_id)));
+    peers.shared_sort_by(|a, b| (&a.site, &a.node_id).cmp(&(&b.site, &b.node_id)));
     for p in &peers {
         let (lag, behind) = lag_of(p.stable_seq(), p.behind_since_ms);
         nodes.push(ClusterNode {
@@ -654,7 +655,7 @@ pub(crate) fn merge_primary_siblings(
     }
     // Keep `this_node` first, then sort peers by (site, node_id) just like `view()`.
     if local.nodes.len() > 1 {
-        local.nodes[1..].sort_by(|a, b| (&a.site, &a.node_id).cmp(&(&b.site, &b.node_id)));
+        local.nodes[1..].shared_sort_by(|a, b| (&a.site, &a.node_id).cmp(&(&b.site, &b.node_id)));
     }
     local.newest_config_seq = local.newest_config_seq.max(primary_newest_seq);
     query_shares(&mut local.nodes);

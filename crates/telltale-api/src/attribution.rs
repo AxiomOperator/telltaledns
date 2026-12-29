@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use telltale_config::SharedSort as _;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -224,7 +225,7 @@ fn rows(sum: BTreeMap<String, u64>, total_bad: u64, limit: usize) -> Vec<Attribu
             ..AttributionRow::default()
         })
         .collect();
-    v.sort_by(|a, b| b.bad.cmp(&a.bad).then_with(|| a.key.cmp(&b.key)));
+    v.shared_sort_by(|a, b| b.bad.cmp(&a.bad).then_with(|| a.key.cmp(&b.key)));
     v.truncate(limit);
     v
 }
@@ -251,7 +252,7 @@ fn top_rows(lists: Vec<&[TopItem]>, total_bad: u64, limit: usize) -> Vec<Attribu
             error_max: Some(err),
         })
         .collect();
-    v.sort_by(|a, b| b.bad.cmp(&a.bad).then_with(|| a.key.cmp(&b.key)));
+    v.shared_sort_by(|a, b| b.bad.cmp(&a.bad).then_with(|| a.key.cmp(&b.key)));
     v.truncate(limit);
     v
 }

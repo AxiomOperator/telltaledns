@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use telltale_config::SharedSort as _;
 
 use serde_json::Value;
 
@@ -531,7 +532,7 @@ impl Builder<'_> {
 
     /// A forwarder zone: its forwarders (by priority) as a group, and a route to it.
     fn forward_route(&mut self, zone: &str, fwd: &mut [Fwd], n: usize) {
-        fwd.sort_by_key(|f| f.priority);
+        fwd.shared_sort_by_key(|f| f.priority);
         let group = format!("technitium-forward-{n}");
         let mut members = Vec::new();
         for (i, f) in fwd.iter().enumerate() {
