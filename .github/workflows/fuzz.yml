@@ -13,6 +13,11 @@ on:
 permissions:
   contents: read
 
+# Pinned (the same one in the Makefile): the nightly of 2026-12-29 cannot compile asn1-rs 0.7.2 (E0308 in
+# oid.rs), so no target built. Go back to `nightly` once a current one builds `fuzz/` again.
+env:
+  NIGHTLY: nightly-2026-12-20
+
 jobs:
   fuzz:
     runs-on: ubuntu-latest
@@ -23,8 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        # A fixed nightly (also in the Makefile): the one of 2026-12-28 doesn't compile asn1-rs 0.7.2.
-        with: { toolchain: nightly-2026-12-20 }
+        with: { toolchain: "${{ env.NIGHTLY }}" }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with: { workspaces: fuzz }
       - run: cargo install cargo-fuzz --locked
@@ -46,9 +50,9 @@ jobs:
           fi
       - name: Fuzz
         working-directory: fuzz
-        # +nightly-...: rust-toolchain.toml pins stable for the repository, and the sanitizer
+        # +$NIGHTLY: rust-toolchain.toml pins stable for the repository, and the sanitizer
         # flags cargo-fuzz passes need nightly.
-        run: cargo +nightly-2026-12-20 fuzz run ${{ matrix.target }} -- -max_total_time=${{ inputs.seconds || 1800 }} -max_len=1500
+        run: cargo "+$NIGHTLY" fuzz run ${{ matrix.target }} -- -max_total_time=${{ inputs.seconds || 1800 }} -max_len=1500
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
