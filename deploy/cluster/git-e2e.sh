@@ -49,7 +49,11 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
 PY
-start_git() { python3 "$E/githttp.py" 28799 "$E/repo.git" & G_PID=$!; sleep 0.5; }
+start_git() { # returns once it answers: a node asks at its start, and then not for poll_secs
+  python3 "$E/githttp.py" 28799 "$E/repo.git" & G_PID=$!
+  for _ in $(seq 100); do (: < /dev/tcp/127.0.0.1/28799) 2>/dev/null && return 0; sleep 0.1; done
+  fail "the test's Git server never answered"
+}
 start_git
 
 shared() { # value -> a shared configuration with one record

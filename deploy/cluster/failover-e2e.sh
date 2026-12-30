@@ -272,7 +272,8 @@ grep -q '"handover":"not_needed"' "$E/m.json" || fail "a replica needs no handov
 kill -9 "$R_PID"; wait "$R_PID" 2>/dev/null || true; R_PID=
 for _ in $(seq 40); do
   [ "$(metric 29101 telltale_cluster_lease_held)" = 0 ] || fail "p was elected while in maintenance"
-  [ "$(q 25401 a.fo.test)" = 10.0.0.1 ] || fail "p stopped answering DNS"
+  # Twice in a row: one query may miss its half second on a busy machine (part 2 counts every query).
+  [ "$(q 25401 a.fo.test)" = 10.0.0.1 ] || [ "$(q 25401 a.fo.test)" = 10.0.0.1 ] || fail "p stopped answering DNS"
   sleep 1
 done
 PCSRF=$(login 28101 "$E/pjar") || fail "the admin can't sign in on p"

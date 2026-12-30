@@ -225,7 +225,9 @@ read -r sf_r sent_r lost_r < "$E/load_r.txt"
 read -r sf_c sent_c lost_c < "$E/load_c.txt"
 [ "$sf_r" = 0 ] || fail "the plain replica answered SERVFAIL $sf_r times of $sent_r"
 [ "$lost_r" = 0 ] && [ "$lost_c" = 0 ] || fail "lost queries: plain replica $lost_r of $sent_r, canary $lost_c of $sent_c"
-[ "$(metric 29601 'telltale_cluster_rollouts_total{outcome="failed"}')" = 1 ] || fail "the failure wasn't counted once"
+failed=   # read again only where the page didn't come (a busy machine)
+for _ in $(seq 10); do failed=$(metric 29601 'telltale_cluster_rollouts_total{outcome="failed"}'); [ -n "$failed" ] && break; sleep 0.5; done
+[ "$failed" = 1 ] || fail "the failure wasn't counted once: ${failed:-no answer}"
 grep -q "rollout failed" "$E/p.log" || fail "the primary's log doesn't say the rollout failed"
 echo "ok (version $BAD failed after $took s; pinned to $S4; canary SERVFAIL $sf_c of $sent_c, 0 lost)"
 
