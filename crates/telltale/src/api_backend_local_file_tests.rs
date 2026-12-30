@@ -1095,7 +1095,7 @@ async fn one_at_a_time_includes_downloads() {
     let first = n.send(
         "POST",
         "/api/v1/simulate",
-        &n.viewer,
+        &n.operator,
         Some(candidate("first")),
     );
     let second = async {
@@ -1111,7 +1111,7 @@ async fn one_at_a_time_includes_downloads() {
             n.send(
                 "POST",
                 "/api/v1/simulate",
-                &n.viewer,
+                &n.operator,
                 Some(candidate("second")),
             ),
         )
